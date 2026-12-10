@@ -1,8 +1,8 @@
 {
   "name": "弈境",
   "id": "com.gomoku.app",
-  "version": "1.5.15",
-  "build": 21,
+  "version": "1.5.16",
+  "build": 22,
   "icon": "icon.png",
   "appearance": "light",
   "capabilities": {
