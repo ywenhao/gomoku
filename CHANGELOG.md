@@ -1,5 +1,9 @@
 # 更新记录
 
+## 1.5.17
+
+- chore(android): 发布 APK 使用固定正式签名
+
 ## 1.5.16
 
 - build(android): 发布 APK 仅包含 arm64-v8a
