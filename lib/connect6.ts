@@ -100,78 +100,16 @@ export function c6LegalMoves(state: C6State, from: number): number[] {
   return out;
 }
 
-/**
- * 二打一要求恰好是「己-己-敌」或「敌-己-己」，且该三格两端紧邻处
- * 不再有棋子。这样可以排除三己一排、敌-己-己-敌、己-己-敌-敌与
- * 己-己-敌-己等不应吃子的图形。
- */
-function isTwoBeatOne(
-  left: number | null,
-  triple: readonly number[],
-  right: number | null,
-  p: Player,
-  moved: number,
-  line: readonly number[],
-  start: number,
-): number | null {
-  const enemy = otherPlayer(p);
-  const contextClear = (v: number | null) => v === null || v === 0;
-  if (
-    triple[0] === p &&
-    triple[1] === p &&
-    triple[2] === enemy &&
-    (moved === line[start] || moved === line[start + 1]) &&
-    contextClear(left) &&
-    contextClear(right)
-  )
-    return line[start + 2];
-  if (
-    triple[0] === enemy &&
-    triple[1] === p &&
-    triple[2] === p &&
-    (moved === line[start + 1] || moved === line[start + 2]) &&
-    contextClear(left) &&
-    contextClear(right)
-  )
-    return line[start];
-  return null;
-}
-
-/**
- * 单线二打二（部分地区称单线双顶吃）：主动排成正好四子相连，己方
- * 两子相连、敌方两子相连，吃掉相邻的那两枚敌子。四子外侧必须为空
- * 或棋盘边界。本应用固定采用这一地区变体。
- */
-function doubleBeat(
-  left: number | null,
-  quad: readonly number[],
-  right: number | null,
-  p: Player,
-  moved: number,
-  line: readonly number[],
-  start: number,
-): number[] {
-  const enemy = otherPlayer(p);
-  if ((left !== null && left !== 0) || (right !== null && right !== 0))
-    return [];
-  if (
-    quad[0] === p &&
-    quad[1] === p &&
-    quad[2] === enemy &&
-    quad[3] === enemy &&
-    (moved === line[start] || moved === line[start + 1])
-  )
-    return [line[start + 2], line[start + 3]];
-  if (
-    quad[0] === enemy &&
-    quad[1] === enemy &&
-    quad[2] === p &&
-    quad[3] === p &&
-    (moved === line[start + 2] || moved === line[start + 3])
-  )
-    return [line[start], line[start + 1]];
-  return [];
-}
+const C6_LINES: readonly (readonly number[])[] = [
+  [0, 1, 2, 3],
+  [4, 5, 6, 7],
+  [8, 9, 10, 11],
+  [12, 13, 14, 15],
+  [0, 4, 8, 12],
+  [1, 5, 9, 13],
+  [2, 6, 10, 14],
+  [3, 7, 11, 15],
+];
 
 function captureAfterMove(
   before: readonly number[],
@@ -179,71 +117,78 @@ function captureAfterMove(
   moved: number,
   p: Player,
 ): number[] {
-  const enemy = otherPlayer(p),
-    flying = countPieces(before, p) === 1,
-    captured = new Set<number>();
-  const lines: number[][] = [];
-  for (let y = 0; y < C6_SIZE; y++)
-    lines.push(Array.from({ length: C6_SIZE }, (_, x) => c6Idx(x, y)));
-  for (let x = 0; x < C6_SIZE; x++)
-    lines.push(Array.from({ length: C6_SIZE }, (_, y) => c6Idx(x, y)));
+  const enemy = otherPlayer(p);
+  const flying = countPieces(before, p) === 1;
+  let mask = 0;
 
-  for (const line of lines) {
-    for (let start = 0; start <= C6_SIZE - 4; start++) {
-      const quad = line.slice(start, start + 4).map((i) => after[i]);
-      for (const i of doubleBeat(
-        start > 0 ? after[line[start - 1]] : null,
-        quad,
-        start + 4 < C6_SIZE ? after[line[start + 4]] : null,
-        p,
-        moved,
-        line,
-        start,
-      ))
-        captured.add(i);
+  for (let li = 0; li < 8; li++) {
+    const line = C6_LINES[li];
+    const c0 = line[0],
+      c1 = line[1],
+      c2 = line[2],
+      c3 = line[3];
+    const v0 = after[c0],
+      v1 = after[c1],
+      v2 = after[c2],
+      v3 = after[c3];
+
+    // 单线二打二
+    if (v0 === p && v1 === p && v2 === enemy && v3 === enemy && (moved === c0 || moved === c1)) {
+      mask |= (1 << c2) | (1 << c3);
+    } else if (v0 === enemy && v1 === enemy && v2 === p && v3 === p && (moved === c2 || moved === c3)) {
+      mask |= (1 << c0) | (1 << c1);
     }
-    for (let start = 0; start <= C6_SIZE - 3; start++) {
-      const cells = line.slice(start, start + 3),
-        triple = cells.map((i) => after[i]),
-        left = start > 0 ? after[line[start - 1]] : null,
-        right = start + 3 < C6_SIZE ? after[line[start + 3]] : null;
 
-      const twoOne = isTwoBeatOne(
-        left,
-        triple,
-        right,
-        p,
-        moved,
-        line,
-        start,
-      );
-      if (twoOne !== null) captured.add(twoOne);
+    // 长度 3 窗口（start = 0 或 1）
+    for (let start = 0; start <= 1; start++) {
+      const a = line[start],
+        b = line[start + 1],
+        c = line[start + 2];
+      const va = after[a],
+        vb = after[b],
+        vc = after[c];
+      const left = start > 0 ? after[line[0]] : null;
+      const right = start === 0 ? after[line[3]] : null;
+      const ctxClear = (left === null || left === 0) && (right === null || right === 0);
 
-      // 夹吃：己-敌-己，外侧至少一处为空，吃中间一子。
+      // 二打一
+      if (ctxClear) {
+        if (va === p && vb === p && vc === enemy && (moved === a || moved === b)) {
+          mask |= 1 << c;
+        } else if (va === enemy && vb === p && vc === p && (moved === b || moved === c)) {
+          mask |= 1 << a;
+        }
+      }
+
+      // 夹吃：己-敌-己，外侧至少一处为空
       if (
-        triple[0] === p &&
-        triple[1] === enemy &&
-        triple[2] === p &&
-        (moved === cells[0] || moved === cells[2]) &&
-        (left === 0 || right === 0)
-      )
-        captured.add(cells[1]);
-
-      // 挑吃：独飞插到两枚敌子中间，同时吃掉两端。
-      if (
-        flying &&
-        triple[0] === enemy &&
-        triple[1] === p &&
-        triple[2] === enemy &&
-        moved === cells[1] &&
+        va === p &&
+        vb === enemy &&
+        vc === p &&
+        (moved === a || moved === c) &&
         (left === 0 || right === 0)
       ) {
-        captured.add(cells[0]);
-        captured.add(cells[2]);
+        mask |= 1 << b;
+      }
+
+      // 挑吃：独飞插到两敌子中间
+      if (
+        flying &&
+        va === enemy &&
+        vb === p &&
+        vc === enemy &&
+        moved === b &&
+        (left === 0 || right === 0)
+      ) {
+        mask |= (1 << a) | (1 << c);
       }
     }
   }
-  return [...captured].sort((a, b) => a - b);
+
+  if (mask === 0) return [];
+  const out: number[] = [];
+  for (let i = 0; i < C6_CELLS; i++) if ((mask & (1 << i)) !== 0) out.push(i);
+  return out;
 }
 
 function legalMovesFor(
@@ -332,7 +277,32 @@ export function c6AllMoves(state: C6State): { from: number; to: number }[] {
   return out;
 }
 
-/** 简单但会优先立即获胜和吃子的 AI。 */
+const C6_CENTER = [
+  0, 1, 1, 0,
+  1, 3, 3, 1,
+  1, 3, 3, 1,
+  0, 1, 1, 0,
+] as const;
+
+function evalC6Board(board: readonly number[], p: Player): number {
+  const enemy = otherPlayer(p);
+  let myCount = 0;
+  let enCount = 0;
+  let pos = 0;
+  for (let i = 0; i < C6_CELLS; i++) {
+    const v = board[i];
+    if (v === p) {
+      myCount++;
+      pos += C6_CENTER[i];
+    } else if (v === enemy) {
+      enCount++;
+      pos -= C6_CENTER[i];
+    }
+  }
+  return (myCount - enCount) * 1000 + pos * 8;
+}
+
+/** 分档六子冲 AI：简单随机、普通 1 层、困难 2 层、地狱 4 层 alpha-beta（低延迟）。 */
 export function connect6Ai(
   state: C6State,
   level: Difficulty,
@@ -341,35 +311,81 @@ export function connect6Ai(
   if (!choices.length) return null;
   if (level === "easy")
     return choices[Math.floor(Math.random() * choices.length)];
+  if (choices.length === 1) return choices[0];
 
-  const p = state.turn,
-    enemy = otherPlayer(p);
-  const scored = choices.map((choice) => {
-    const next = moveConnect6(state, choice.from, choice.to)!,
-      captures = next.moves[next.moves.length - 1].captured?.length ?? 0,
-      enemyMoves = c6AllMoves({ ...next, turn: enemy, result: null });
-    let danger = 0;
-    for (const move of enemyMoves) {
-      const reply = moveConnect6(
-        { ...next, turn: enemy, result: null },
-        move.from,
-        move.to,
-      );
-      const amount = reply?.moves[reply.moves.length - 1].captured?.length ?? 0;
-      if (amount > danger) danger = amount;
+  const maxDepth = level === "hell" ? 4 : level === "hard" ? 2 : 1;
+  const deadline = Date.now() + (level === "hell" ? 70 : level === "hard" ? 35 : 15);
+  let nodes = 0;
+  let aborted = false;
+
+  const negamax = (
+    cur: C6State,
+    depth: number,
+    alpha: number,
+    beta: number,
+  ): number => {
+    nodes++;
+    if ((nodes & 31) === 0 && Date.now() > deadline) {
+      aborted = true;
+      return 0;
     }
-    const x = choice.to % C6_SIZE,
-      y = Math.floor(choice.to / C6_SIZE),
-      center = 3 - (Math.abs(1.5 - x) + Math.abs(1.5 - y));
-    const score =
-      (next.result?.winner === p ? 1_000_000 : 0) +
-      captures * 4_000 +
-      (captures ? 800 : 0) -
-      danger * 1_200 -
-      enemyMoves.length * 8 +
-      center * 6;
-    return { choice, score };
-  });
-  scored.sort((a, b) => b.score - a.score);
-  return scored[0].choice;
+    if (cur.result) {
+      return cur.result.winner === cur.turn ? 1_000_000 + depth * 100 : -(1_000_000 + depth * 100);
+    }
+    if (depth <= 0) return evalC6Board(cur.board, cur.turn);
+    const list = c6AllMoves(cur);
+    if (!list.length) return -(1_000_000 + depth * 100);
+
+    let best = -Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const next = moveConnect6(cur, list[i].from, list[i].to)!;
+      const sc = next.result
+        ? 1_000_000 + depth * 100
+        : -negamax(next, depth - 1, -beta, -alpha);
+      if (aborted) return best === -Infinity ? 0 : best;
+      if (sc > best) best = sc;
+      if (best > alpha) alpha = best;
+      if (alpha >= beta) break;
+    }
+    return best;
+  };
+
+  // 先按立即胜负与吃子排序，加速剪枝
+  const rootOrdered = choices
+    .map((choice) => {
+      const next = moveConnect6(state, choice.from, choice.to)!;
+      const cap = next.moves[next.moves.length - 1].captured?.length ?? 0;
+      const immWin = next.result?.winner === state.turn ? 1 : 0;
+      return { choice, next, key: immWin * 10000 + cap * 100 + C6_CENTER[choice.to] };
+    })
+    .sort((a, b) => b.key - a.key);
+
+  if (rootOrdered[0].next.result?.winner === state.turn) {
+    return rootOrdered[0].choice;
+  }
+
+  let bestMove = rootOrdered[0].choice;
+  for (let depth = 1; depth <= maxDepth; depth++) {
+    let layerBest = rootOrdered[0].choice;
+    let layerScore = -Infinity;
+    let alpha = -Infinity;
+    for (let i = 0; i < rootOrdered.length; i++) {
+      const item = rootOrdered[i];
+      const sc =
+        depth === 1
+          ? evalC6Board(item.next.board, state.turn) +
+            (item.next.moves[item.next.moves.length - 1].captured?.length ?? 0) * 120
+          : -negamax(item.next, depth - 1, -Infinity, -alpha);
+      if (aborted) break;
+      if (sc > layerScore) {
+        layerScore = sc;
+        layerBest = item.choice;
+      }
+      if (sc > alpha) alpha = sc;
+    }
+    if (aborted) break;
+    bestMove = layerBest;
+    if (layerScore >= 900_000) break;
+  }
+  return bestMove;
 }

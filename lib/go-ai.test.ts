@@ -83,3 +83,33 @@ test("围棋 AI 的地狱档在预算内返回", () => {
   expect(m.pass || playGo(b, size, m.x, m.y, 1).ok).toBe(true);
   expect(Date.now() - started).toBeLessThan(2000);
 });
+
+test("19 路围棋中盘 hard / hell 档响应迅速且着法合法", () => {
+  const size = 19 as GoSize;
+  const b = createGoBoard(size);
+  // 在四角、四边与中腹布置约 36 子模拟实战中盘
+  const coords: [number, number, 1 | 2][] = [
+    [3, 3, 1], [15, 3, 2], [3, 15, 1], [15, 15, 2],
+    [5, 3, 2], [3, 5, 1], [5, 4, 2], [4, 5, 1],
+    [13, 3, 1], [15, 5, 2], [13, 4, 1], [14, 5, 2],
+    [9, 3, 1], [9, 15, 2], [3, 9, 1], [15, 9, 2],
+    [9, 9, 1], [10, 9, 2], [9, 10, 1], [10, 10, 2],
+    [8, 9, 1], [11, 9, 2], [8, 10, 1], [11, 10, 2],
+    [6, 15, 2], [5, 14, 1], [12, 15, 1], [13, 14, 2],
+    [6, 6, 1], [12, 6, 2], [6, 12, 2], [12, 12, 1],
+    [7, 7, 2], [11, 7, 1], [7, 11, 1], [11, 11, 2],
+  ];
+  for (const [x, y, p] of coords) b[at(x, y, size)] = p;
+
+  for (const [level, limitMs] of [
+    ["normal", 250],
+    ["hard", 350],
+    ["hell", 500],
+  ] as const) {
+    const t0 = Date.now();
+    const m = findGoMove(b, size, 1, level, -1);
+    const dt = Date.now() - t0;
+    expect(m.pass || playGo(b, size, m.x, m.y, 1).ok).toBe(true);
+    expect(dt < limitMs).toBe(true);
+  }
+});

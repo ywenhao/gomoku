@@ -145,13 +145,13 @@ export function MultiBoard(props: {
               >
                 <If when={target()}>
                   <View
-                    pointerEvents="none"
                     style={{
                       position: "absolute",
                       width: stone(),
                       height: stone(),
                       borderRadius: stone() / 2,
                       backgroundColor: "rgba(115,156,96,0.34)",
+                      pointerEvents: "none",
                     }}
                   />
                 </If>
@@ -611,7 +611,6 @@ export function MultiBoard(props: {
               </View>
               <If when={m.kind === "xiangqi" && props.targets().includes(i()) && preview() !== 0}>
                 <View
-                  pointerEvents="none"
                   testID={`xiangqi-target-${i()}`}
                   style={{
                     position: "absolute",
@@ -624,6 +623,7 @@ export function MultiBoard(props: {
                     opacity: 0.4,
                     alignItems: "center",
                     justifyContent: "center",
+                    pointerEvents: "none",
                   }}
                 >
                   <Text

@@ -67,7 +67,7 @@
 
 ## 开发与验证
 
-需要 Node.js 20+（仅工具脚本使用）以及 `nsh 0.2.0`。应用没有额外运行时依赖。
+需要 Node.js 20+（仅工具脚本使用）以及 `nsh 0.9.0`。应用没有额外运行时依赖。
 
 ```sh
 npm run dev             # 当前系统原生窗口
@@ -84,7 +84,7 @@ npm run package:linux   # Linux包，输出 dist/linux/
 
 测试覆盖规则边界、国际象棋标准走法数与特殊着、全部象棋题面 / 解答、军棋战斗与布阵、飞行棋骰子与撞机、跳棋星盘与连跳、六子冲移子与多种吃子图形、棋钟加秒 / 读秒 / 超时、坏档、棋谱重放、学习和八棋种界面流程。手动测试时钟无需等待真实比赛时长。可用 `nsh test --target web --browser <chromium路径>` 验证真实浏览器绘制。
 
-主要新增文件：`lib/royal.ts`（两种象棋）、`lib/race.ts`（飞行棋与中国跳棋）、`lib/junqi.ts`、`lib/connect6.ts`、`lib/clock.ts`、`lib/multigame.ts`，以及对应纯规则测试；界面位于 `components/MultiGame.tsx`、`MultiBoard.tsx`、`Guide.tsx`、`Endgames.tsx`。
+主要文件：`lib/royal.ts`（两种象棋）、`lib/race.ts`（飞行棋与中国跳棋）、`lib/junqi.ts`、`lib/connect6.ts`、`lib/clock.ts`、`lib/multigame.ts`，以及对应纯规则测试；界面位于 `components/Home.tsx`（响应式四栏大厅壳层）、`PuzzlesHub.tsx`、`LearnHub.tsx`、`Vault.tsx`、`Menu.tsx`、`MultiGame.tsx`、`MultiBoard.tsx`、`Guide.tsx`、`Endgames.tsx`。
 
 ## 部署 Web 到 Cloudflare Pages
 

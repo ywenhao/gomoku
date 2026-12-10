@@ -1,5 +1,4 @@
 import {
-  Scroll,
   Text,
   View,
   signal,
@@ -8,11 +7,11 @@ import {
   untracked,
   batch,
 } from "nsh";
-import { windowSize } from "nsh/device";
-import { C, PressButton, ConfirmButton } from "./ui";
+import { C, ConfirmButton, GameHeader, PressButton } from "./ui";
+import { MenuPanel } from "./Menu";
 import { MultiBoard, PLAYER_COLORS } from "./MultiBoard";
 import { GuideStrip } from "./Guide";
-import { gameMeta, gameName, isComplexGame } from "../lib/catalog";
+import { gameMeta, isComplexGame } from "../lib/catalog";
 import {
   createMatch,
   applyAction,
@@ -58,6 +57,13 @@ import type { GoFinish } from "./GoGame";
 import { outcomeForWinner } from "../lib/score";
 import { findTimeControl } from "../lib/clock";
 
+const LEVEL_NAME: Record<Difficulty, string> = {
+  easy: "简单",
+  normal: "普通",
+  hard: "困难",
+  hell: "地狱",
+};
+
 export function MultiGame(props: {
   kind: ExtraKind;
   initial: SavedGame | null;
@@ -66,9 +72,18 @@ export function MultiGame(props: {
   limitOn: boolean;
   timeControl: string;
   checkerPlayers: CheckerPlayers;
+  soundOn: boolean;
   helpOpen: boolean;
+  score: number;
+  best: number;
+  win: number;
+  loss: number;
+  draw: number;
+  onLevel: (l: Difficulty) => void;
+  onSound: () => void;
   onHome: () => void;
   onHelp: () => void;
+  onExit: () => void;
   onSnapshot: (s: SavedGame | null) => void;
   onFinish: (s: GoFinish) => void;
   onRecord: (s: RecordInput) => void;
@@ -82,6 +97,8 @@ export function MultiGame(props: {
     : null;
   const initialBoard = signal(restored ? initial?.initialBoard : undefined);
   const match = signal<Match>(restored ?? createMatch(props.kind, players));
+  const level = signal<Difficulty>(initial?.level ?? props.level);
+  const thinking = signal(false);
   const actions = signal<Action[]>(
       restored && initial?.actions ? initial.actions : [],
     ),
@@ -163,7 +180,7 @@ export function MultiGame(props: {
       initialBoard: initialBoard(),
       checkerPlayers: props.kind === "checkers" ? players : undefined,
       mode: props.mode,
-      level: props.level,
+      level: level(),
       limitOn: props.limitOn,
       leftMs: remainingMs(sideOf(clock(), clock().turn)),
       clock: clock(),
@@ -449,7 +466,7 @@ export function MultiGame(props: {
     props.onRecord({
       game: props.kind,
       mode: props.mode,
-      level: props.level,
+      level: level(),
       actions: actions(),
       initialBoard: initialBoard(),
       checkerPlayers: props.kind === "checkers" ? players : undefined,
@@ -489,58 +506,118 @@ export function MultiGame(props: {
     match();
     if (props.mode !== "aiai") untracked(() => props.onSnapshot(snapshot()));
   });
+  function changeLevel(next: Difficulty) {
+    if (level() === next) return;
+    level.set(next);
+    props.onLevel(next);
+    notice.set(`难度：${LEVEL_NAME[next]}`);
+  }
+  function restartMatch() {
+    settled = false;
+    batch(() => {
+      const nextMatch = createMatch(props.kind, players);
+      match.set(nextMatch);
+      actions.set([]);
+      initialBoard.set(undefined);
+      clock.set(createClock(control, clockSlotForMatch(nextMatch)));
+      review.set(null);
+      replaying.set(false);
+      setup.set(props.kind === "junqi" && props.mode !== "aiai" ? 1 : 0);
+      handoff.set(false);
+      selected.set(-1);
+      menu.set(false);
+      paused.set(false);
+      thinking.set(false);
+      promotion.set(null);
+      notice.set("");
+      drawOffer.set(false);
+      undos.set(0);
+      timeouts.set(0);
+      started.set(Date.now());
+    });
+  }
   effect(() => {
     if (!blocked() && props.mode !== "pvp") {
-      if (props.mode === "pve" && turn() === 1) return;
+      if (props.mode === "pve" && turn() === 1) {
+        thinking.set(false);
+        return;
+      }
+      thinking.set(true);
       const captured = match();
+      const lv = level();
       const timer = setTimeout(
         () => {
-          if (untracked(() => match()) !== captured || untracked(blocked))
+          if (untracked(() => match()) !== captured || untracked(blocked)) {
+            thinking.set(false);
             return;
+          }
           let a: Action | null = null;
           try {
-            a = matchAi(captured, props.level);
+            a = matchAi(captured, lv);
           } catch {
             a = matchAi(captured, "easy");
           }
+          thinking.set(false);
           if (a) untracked(() => commit(a));
           else notice.set("当前无合法着");
         },
-        props.mode === "aiai" ? 850 : 450,
+        props.mode === "aiai" ? 850 : 120,
       );
-      return () => clearTimeout(timer);
+      return () => {
+        clearTimeout(timer);
+        thinking.set(false);
+      };
     }
+    thinking.set(false);
   });
   effect(() => {
     const stop = blocked() || !props.limitOn || props.mode === "aiai";
     untracked(() => clock.update((c) => ({ ...c, lastAt: Date.now() })));
     if (stop) return;
-    const timer = setInterval(
-      () =>
-        untracked(() => {
-          if (!syncTime()) return;
-          const tick = tickClock(clock(), Date.now());
-          if (tick.timeout !== null && !isComplexGame(props.kind)) {
-            timeouts.update((n) => n + 1);
-            props.playSound("timeout");
-            notice.set("回合超时，系统代走合法着");
-            const m = match();
-            let a = matchAi(m, "easy");
+    let timer: number | undefined;
+    const step = () => {
+      let keepGoing = true;
+      let wait = 1000;
+      untracked(() => {
+        if (!syncTime()) {
+          keepGoing = false;
+          return;
+        }
+        const cur = clock();
+        const tick = tickClock(cur, Date.now());
+        if (tick.timeout !== null && !isComplexGame(props.kind)) {
+          timeouts.update((n) => n + 1);
+          props.playSound("timeout");
+          notice.set("回合超时，系统代走合法着");
+          const m = match();
+          let a = matchAi(m, "easy");
+          if (a) commit(a);
+          if (
+            m.kind === "ludo" &&
+            "die" in match().state &&
+            (match().state as { die: number }).die
+          ) {
+            a = matchAi(match(), "easy");
             if (a) commit(a);
-            if (
-              m.kind === "ludo" &&
-              "die" in match().state &&
-              (match().state as { die: number }).die
-            ) {
-              a = matchAi(match(), "easy");
-              if (a) commit(a);
-            }
           }
-        }),
-      100,
-    );
+          keepGoing = !match().state.result;
+        }
+        if (keepGoing) {
+          const rem = remainingMs(sideOf(clock(), clock().turn));
+          const nextSecMs = Math.floor((Math.max(1, rem) - 1) / 1000) * 1000;
+          wait = Math.max(50, Math.min(1000, rem - nextSecMs));
+        }
+      });
+      if (keepGoing) timer = setTimeout(step, wait);
+    };
+    const initRem = untracked(() => {
+      const c = clock();
+      return remainingMs(sideOf(c, c.turn));
+    });
+    const initNext = Math.floor((Math.max(1, initRem) - 1) / 1000) * 1000;
+    timer = setTimeout(step, Math.max(50, Math.min(1000, initRem - initNext)));
     return () => {
-      clearInterval(timer);
+      if (timer !== undefined) clearTimeout(timer);
       untracked(() => {
         if (!match().state.result) syncTime();
         props.onSnapshot(snapshot());
@@ -584,13 +661,42 @@ export function MultiGame(props: {
       props.playSound("tick");
     }
   });
-  const menuMaxHeight = Math.max(280, Math.min(640, windowSize().height - 72));
   const boardAspect =
     props.kind === "junqi"
       ? 12 / 5
       : props.kind === "xiangqi"
         ? 10 / 9
         : 1;
+  const headerSubtitle = computed(() => {
+    const modeText =
+      props.mode === "pvp"
+        ? props.kind === "ludo"
+          ? "四人轮流"
+          : props.kind === "checkers"
+            ? `${players} 人轮流`
+            : "本地双人"
+        : props.mode === "aiai"
+          ? `AI 观战 · ${LEVEL_NAME[level()]}`
+          : `对战 AI · ${LEVEL_NAME[level()]}`;
+    const timeText =
+      props.mode === "aiai"
+        ? ""
+        : ` · ${props.limitOn ? control.label : "不限时"}`;
+    return `${gameMeta(props.kind).board} · ${modeText}${timeText}`;
+  });
+  const claimReason = computed(() =>
+    props.kind === "chess" || props.kind === "xiangqi"
+      ? drawClaim(match().state as RoyalState)
+      : null,
+  );
+  const canSave = computed(
+    () =>
+      !(
+        props.kind === "junqi" &&
+        props.mode !== "aiai" &&
+        !match().state.result
+      ),
+  );
   return (
     <View
       style={{
@@ -606,110 +712,105 @@ export function MultiGame(props: {
           flex: 1,
           width: "100%",
           maxWidth: 640,
-          padding: 8,
-          gap: 5,
+          paddingHorizontal: 10,
+          paddingBottom: 6,
+          gap: 4,
         }}
       >
+        <GameHeader
+          kind={props.kind}
+          subtitle={headerSubtitle()}
+          onBack={() => {
+            props.onSnapshot(snapshot());
+            props.onHome();
+          }}
+          onHelp={props.onHelp}
+          onMenu={() => menu.update((v) => !v)}
+          backTestID="extra-back"
+          helpTestID="extra-help"
+          menuTestID="extra-menu"
+          compact
+        />
+        <GuideStrip kind={props.kind} defaultOpen={false} compact />
         <View
           style={{
             flexDirection: "row",
-            justifyContent: "space-between",
+            flexWrap: "wrap",
             alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
           }}
         >
-          <Text style={{ fontSize: 21, fontWeight: "700", color: C.ink }}>
-            {gameName(props.kind)}
+          <Text
+            testID="extra-status"
+            style={{
+              fontSize: 13,
+              color: PLAYER_COLORS[turn() - 1],
+              fontWeight: "600",
+            }}
+          >
+            {match().state.result
+              ? `对局结束 · ${match().state.result!.winner ? `玩家${match().state.result!.winner}获胜` : "和棋"}`
+              : setup()
+                ? `玩家${setup()}布阵`
+                : handoff()
+                  ? "请交给下一位玩家"
+                  : thinking()
+                    ? `玩家${turn()} · AI 思考中…`
+                    : `轮到玩家${turn()}${paused() ? " · 暂停" : ""}`}
           </Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <PressButton
-              label="规则"
-              testID="extra-help"
-              onPress={props.onHelp}
-              size="small"
-            />
-            <PressButton
-              label="菜单"
-              testID="extra-menu"
-              onPress={() => menu.update((v) => !v)}
-              size="small"
-            />
-          </View>
-        </View>
-        <Text style={{ color: C.muted, fontSize: 10 }}>
-          {gameMeta(props.kind).board} ·{" "}
-          {props.mode === "pvp"
-            ? props.kind === "ludo"
-              ? "四人轮流"
-              : props.kind === "checkers"
-                ? `${players} 人轮流`
-                : "本地双人"
-            : props.mode === "aiai"
-              ? "AI 观战"
-              : "对战 AI"}{" "}
-          · {props.limitOn ? control.label : "不限时"}
-        </Text>
-        <GuideStrip kind={props.kind} defaultOpen={false} compact />
-        <Text
-          testID="extra-status"
-          style={{
-            fontSize: 13,
-            color: PLAYER_COLORS[turn() - 1],
-            fontWeight: "600",
-          }}
-        >
-          {match().state.result
-            ? `对局结束 · ${match().state.result!.winner ? `玩家${match().state.result!.winner}获胜` : "和棋"}`
-            : setup()
-              ? `玩家${setup()}布阵`
-              : handoff()
-                ? "请交给下一位玩家"
-                : `轮到玩家${turn()}${paused() ? " · 暂停" : ""}`}
-        </Text>
-        <If when={props.limitOn && props.mode !== "aiai" && !setup()}>
-          <View style={{ flexDirection: "row", gap: 10 }}>
-            <If
-              when={control.kind === "per-move"}
-              else={
-                <>
-                  <Text
-                    testID="extra-clock-1"
-                    style={{
-                      fontSize: 12,
-                      color: clockUrgent(clock().p1, control)
-                        ? C.accent
-                        : C.ink,
-                    }}
-                  >
-                    玩家1 {formatClock(clock().p1, control)}
-                  </Text>
-                  <Text
-                    testID="extra-clock-2"
-                    style={{
-                      fontSize: 12,
-                      color: clockUrgent(clock().p2, control)
-                        ? C.accent
-                        : C.ink,
-                    }}
-                  >
-                    玩家2 {formatClock(clock().p2, control)}
-                  </Text>
-                </>
-              }
-            >
-              <Text
-                testID="extra-clock-current"
-                style={{
-                  fontSize: 12,
-                  color: clockUrgent(sideOf(clock(), clock().turn), control)
-                    ? C.accent
-                    : C.ink,
-                }}
+          <If when={props.limitOn && props.mode !== "aiai" && !setup()}>
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <If
+                when={control.kind === "per-move"}
+                else={
+                  <>
+                    <Text
+                      testID="extra-clock-1"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        fontVariant: ["tabular-nums"],
+                        color: clockUrgent(clock().p1, control)
+                          ? C.accent
+                          : C.ink,
+                      }}
+                    >
+                      玩家1 {formatClock(clock().p1, control)}
+                    </Text>
+                    <Text
+                      testID="extra-clock-2"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        fontVariant: ["tabular-nums"],
+                        color: clockUrgent(clock().p2, control)
+                          ? C.accent
+                          : C.ink,
+                      }}
+                    >
+                      玩家2 {formatClock(clock().p2, control)}
+                    </Text>
+                  </>
+                }
               >
-                当前回合 {formatClock(sideOf(clock(), clock().turn), control)}
-              </Text>
-            </If>
-          </View>
-        </If>
+                <Text
+                  testID="extra-clock-current"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    fontVariant: ["tabular-nums"],
+                    color: clockUrgent(sideOf(clock(), clock().turn), control)
+                      ? C.accent
+                      : C.ink,
+                  }}
+                >
+                  当前回合 {formatClock(sideOf(clock(), clock().turn), control)}
+                </Text>
+              </If>
+            </View>
+          </If>
+        </View>
         <If when={notice()}>
           <Text
             testID="extra-notice"
@@ -734,8 +835,8 @@ export function MultiGame(props: {
                 Math.floor(
                   Math.min(
                     520,
-                    e.size.width,
-                    e.size.height / boardAspect,
+                    e.bounds.size.width,
+                    e.bounds.size.height / boardAspect,
                   ),
                 ),
               ),
@@ -936,93 +1037,77 @@ export function MultiGame(props: {
             </Each>
           </View>
         </If>
-        <View style={{ flexDirection: "row", gap: 5 }}>
-          <PressButton
-            label="悔棋"
-            testID="extra-undo"
-            size="small"
-            grow
-            disabled={
-              !actions().length ||
-              !!match().state.result ||
-              props.kind === "junqi" ||
-              props.mode === "aiai"
-            }
-            onPress={undo}
-          />
-          <PressButton
-            label={paused() ? "继续" : "暂停"}
-            testID="extra-pause"
-            size="small"
-            grow
-            disabled={!!match().state.result || setup() > 0}
-            onPress={() => paused.update((v) => !v)}
-          />
-          <PressButton
-            label="保存棋谱"
-            testID="extra-record"
-            size="small"
-            grow
-            disabled={
-              props.kind === "junqi" &&
-              props.mode !== "aiai" &&
-              !match().state.result
-            }
-            onPress={record}
-          />
-          <PressButton
-            label="首页"
-            testID="extra-back"
-            size="small"
-            grow
-            onPress={() => {
-              props.onSnapshot(snapshot());
-              props.onHome();
-            }}
-          />
-        </View>
-        <If when={!match().state.result && !setup()}>
-          <View style={{ flexDirection: "row", gap: 5 }}>
-            <ConfirmButton
-              label="认输"
-              confirmLabel="确认认输"
-              disabled={!human() || props.kind === "ludo"}
-              testID="extra-resign"
-              size="small"
-              grow
-              onConfirm={() => {
-                if (human()) finish(followingPlayer(), "认输");
-              }}
-            />
-            <If when={props.kind !== "ludo"}>
+        {/* 进行中核心操作栏（单行紧凑布局；保存棋谱与设置归于顶部菜单） */}
+        <If when={!match().state.result && !setup() && props.mode !== "aiai"}>
+          <View style={{ gap: 5 }}>
+            <If when={!!claimReason() && human()}>
               <PressButton
-                label="提议和棋"
-                disabled={!human()}
-                testID="extra-draw"
-                size="small"
-                grow
-                onPress={() => drawOffer.set(true)}
-              />
-            </If>
-            <If when={props.kind === "chess" || props.kind === "xiangqi"}>
-              <PressButton
-                label="申请规则和棋"
+                label={`申请规则和棋（${claimReason()}）`}
                 testID={
                   props.kind === "chess" ? "chess-claim" : "xiangqi-claim"
                 }
                 size="small"
-                grow
-                disabled={!human() || !drawClaim(match().state as RoyalState)}
+                tone="primary"
                 onPress={() => {
-                  const reason = drawClaim(match().state as RoyalState);
+                  const reason = claimReason();
                   if (reason) finish(0, reason);
                 }}
               />
             </If>
+            <View style={{ flexDirection: "row", gap: 5 }}>
+              <PressButton
+                label="悔棋"
+                testID="extra-undo"
+                size="small"
+                grow
+                disabled={!actions().length || props.kind === "junqi"}
+                onPress={undo}
+              />
+              <PressButton
+                label={paused() ? "继续" : "暂停"}
+                testID="extra-pause"
+                size="small"
+                grow
+                onPress={() => paused.update((v) => !v)}
+              />
+              <If when={props.kind !== "ludo"}>
+                <PressButton
+                  label="和棋"
+                  disabled={!human()}
+                  testID="extra-draw"
+                  size="small"
+                  grow
+                  onPress={() => drawOffer.set(true)}
+                />
+                <ConfirmButton
+                  label="认输"
+                  confirmLabel="确认认输"
+                  disabled={!human()}
+                  testID="extra-resign"
+                  size="small"
+                  grow
+                  onConfirm={() => {
+                    if (human()) finish(followingPlayer(), "认输");
+                  }}
+                />
+              </If>
+            </View>
           </View>
         </If>
+
         <If when={drawOffer()}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              padding: 7,
+              borderRadius: 10,
+              backgroundColor: C.panel,
+              borderWidth: 1,
+              borderColor: C.line,
+            }}
+          >
             <Text style={{ color: C.ink, fontSize: 11, flex: 1 }}>
               双方同意才能协议和棋。
             </Text>
@@ -1030,176 +1115,193 @@ export function MultiGame(props: {
               label={props.mode === "pve" ? "AI 判断" : "接受和棋"}
               testID="extra-draw-accept"
               size="small"
+              tone="primary"
               onPress={() => {
                 if (props.mode === "pve") {
-                  notice.set("AI暂不接受，继续对局");
+                  notice.set("AI 暂不接受，继续对局");
                   drawOffer.set(false);
                 } else finish(0, "双方协议和棋");
               }}
             />
             <PressButton
-              label="继续对局"
+              label="取消"
               size="small"
+              tone="subtle"
               onPress={() => drawOffer.set(false)}
             />
           </View>
         </If>
-        <If when={props.mode === "aiai" || !!match().state.result}>
-          <View style={{ flexDirection: "row", gap: 5 }}>
-            <PressButton
-              label="上一步"
-              testID="extra-prev"
-              size="small"
-              grow
-              disabled={(review() ?? actions().length) === 0}
-              onPress={() =>
-                review.set(Math.max(0, (review() ?? actions().length) - 1))
-              }
-            />
-            <PressButton
-              label="下一步"
-              testID="extra-next"
-              size="small"
-              grow
-              disabled={review() === null || review()! >= actions().length}
-              onPress={() =>
-                review.update((n) => Math.min(actions().length, (n ?? 0) + 1))
-              }
-            />
-            <PressButton
-              label={replaying() ? "停止回放" : "整局回放"}
-              testID="extra-replay"
-              size="small"
-              grow
-              onPress={() => {
-                if (replaying()) replaying.set(false);
-                else {
-                  review.set(0);
-                  replaying.set(true);
+
+        {/* AI 观战控制栏 */}
+        <If when={props.mode === "aiai" && !match().state.result}>
+          <View style={{ gap: 5 }}>
+            <View style={{ flexDirection: "row", gap: 5 }}>
+              <PressButton
+                label={paused() ? "继续" : "暂停"}
+                testID="extra-pause"
+                size="small"
+                tone="primary"
+                grow
+                onPress={() => paused.update((v) => !v)}
+              />
+              <PressButton
+                label="上一步"
+                testID="extra-prev"
+                size="small"
+                grow
+                disabled={(review() ?? actions().length) === 0}
+                onPress={() =>
+                  review.set(Math.max(0, (review() ?? actions().length) - 1))
                 }
-              }}
-            />
-            <PressButton
-              label="回到现场"
-              testID="extra-current"
-              size="small"
-              grow
-              onPress={() => {
-                review.set(null);
-                replaying.set(false);
-              }}
-            />
+              />
+              <PressButton
+                label="下一步"
+                testID="extra-next"
+                size="small"
+                grow
+                disabled={review() === null || review()! >= actions().length}
+                onPress={() =>
+                  review.update((n) => Math.min(actions().length, (n ?? 0) + 1))
+                }
+              />
+              <PressButton
+                label={replaying() ? "停播" : "回放"}
+                testID="extra-replay"
+                size="small"
+                grow
+                disabled={actions().length < 2}
+                onPress={() => {
+                  if (replaying()) replaying.set(false);
+                  else {
+                    review.set(0);
+                    replaying.set(true);
+                  }
+                }}
+              />
+            </View>
+            <View style={{ flexDirection: "row", gap: 5 }}>
+              <PressButton
+                label="保存棋谱"
+                testID="extra-record"
+                size="small"
+                grow
+                disabled={actions().length === 0}
+                onPress={record}
+              />
+              <PressButton
+                label="回到现场"
+                testID="extra-current"
+                size="small"
+                grow
+                disabled={review() === null && !replaying()}
+                onPress={() => {
+                  review.set(null);
+                  replaying.set(false);
+                }}
+              />
+            </View>
+          </View>
+        </If>
+
+        {/* 终局复盘与再开 */}
+        <If when={!!match().state.result}>
+          <View style={{ gap: 5 }}>
+            <View style={{ flexDirection: "row", gap: 5 }}>
+              <PressButton
+                label="上一步"
+                testID="extra-prev"
+                size="small"
+                grow
+                disabled={(review() ?? actions().length) === 0}
+                onPress={() =>
+                  review.set(Math.max(0, (review() ?? actions().length) - 1))
+                }
+              />
+              <PressButton
+                label="下一步"
+                testID="extra-next"
+                size="small"
+                grow
+                disabled={review() === null || review()! >= actions().length}
+                onPress={() =>
+                  review.update((n) => Math.min(actions().length, (n ?? 0) + 1))
+                }
+              />
+              <PressButton
+                label={replaying() ? "停止回放" : "整局回放"}
+                testID="extra-replay"
+                size="small"
+                grow
+                disabled={actions().length < 2}
+                onPress={() => {
+                  if (replaying()) replaying.set(false);
+                  else {
+                    review.set(0);
+                    replaying.set(true);
+                  }
+                }}
+              />
+              <PressButton
+                label="回到终局"
+                testID="extra-current"
+                size="small"
+                grow
+                disabled={review() === null && !replaying()}
+                onPress={() => {
+                  review.set(null);
+                  replaying.set(false);
+                }}
+              />
+            </View>
+            <View style={{ flexDirection: "row", gap: 5 }}>
+              <PressButton
+                label="保存棋谱"
+                testID="extra-record"
+                size="small"
+                grow
+                disabled={!canSave()}
+                onPress={record}
+              />
+              <PressButton
+                label="再来一局"
+                testID="extra-restart"
+                size="small"
+                tone="primary"
+                grow
+                onPress={restartMatch}
+              />
+            </View>
           </View>
         </If>
       </View>
+
+      {/* 统一对局菜单 */}
       <If when={menu()}>
-        <View
-          testID="extra-menu-overlay"
-          style={{
-            position: "absolute",
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 16,
-            zIndex: 20,
+        <MenuPanel
+          kind={props.kind}
+          mode={props.mode}
+          level={level()}
+          limitOn={props.limitOn}
+          soundOn={props.soundOn}
+          canSaveRecord={canSave()}
+          score={props.score}
+          best={props.best}
+          win={props.win}
+          loss={props.loss}
+          draw={props.draw}
+          settingsNote="对战模式与时间规则可在大厅开启新局时调整。"
+          onLevel={changeLevel}
+          onSound={props.onSound}
+          onRestart={restartMatch}
+          onSaveRecord={record}
+          onHome={() => {
+            props.onSnapshot(snapshot());
+            props.onHome();
           }}
-        >
-          <View
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              right: 0,
-              bottom: 0,
-              backgroundColor: "rgba(38,28,18,0.42)",
-            }}
-            onPress={() => menu.set(false)}
-          />
-          <Scroll
-            testID="extra-menu-panel"
-            style={{
-              width: "100%",
-              maxWidth: 420,
-              maxHeight: menuMaxHeight,
-              backgroundColor: C.panel,
-              borderRadius: 22,
-              borderWidth: 1,
-              borderColor: C.line,
-              boxShadow: "0 24px 60px rgba(40,26,12,0.34)",
-            }}
-            contentStyle={{ padding: 18, gap: 9 }}
-          >
-            <View style={{ gap: 3, marginBottom: 3 }}>
-              <Text style={{ fontSize: 20, fontWeight: "700", color: C.ink }}>
-                对局菜单
-              </Text>
-              <Text style={{ fontSize: 10, color: C.muted, letterSpacing: 1.2 }}>
-                {gameName(props.kind)} · 本地菜单打开期间暂停棋钟
-              </Text>
-            </View>
-            <Text style={{ color: C.muted, fontSize: 12, lineHeight: 19 }}>
-              新时限和难度在首页设置后，开新局生效。
-            </Text>
-            <PressButton
-              label="返回对局"
-              testID="extra-menu-close"
-              onPress={() => menu.set(false)}
-            />
-            <PressButton
-              label="保存棋谱"
-              testID="extra-save"
-              disabled={
-                props.kind === "junqi" &&
-                props.mode !== "aiai" &&
-                !match().state.result
-              }
-              onPress={record}
-            />
-            <ConfirmButton
-              label="重新开始"
-              confirmLabel="确认重开"
-              testID="extra-restart"
-              onConfirm={() => {
-                settled = false;
-                batch(() => {
-                  const nextMatch = createMatch(props.kind, players);
-                  match.set(nextMatch);
-                  actions.set([]);
-                  initialBoard.set(undefined);
-                  clock.set(
-                    createClock(control, clockSlotForMatch(nextMatch)),
-                  );
-                  review.set(null);
-                  replaying.set(false);
-                  setup.set(
-                    props.kind === "junqi" && props.mode !== "aiai" ? 1 : 0,
-                  );
-                  handoff.set(false);
-                  selected.set(-1);
-                  menu.set(false);
-                  paused.set(false);
-                  promotion.set(null);
-                  notice.set("");
-                  drawOffer.set(false);
-                  undos.set(0);
-                  timeouts.set(0);
-                  started.set(Date.now());
-                });
-              }}
-            />
-            <PressButton
-              label="返回首页"
-              testID="extra-home"
-              onPress={() => {
-                props.onSnapshot(snapshot());
-                props.onHome();
-              }}
-            />
-          </Scroll>
-        </View>
+          onHelp={props.onHelp}
+          onExit={props.onExit}
+          onClose={() => menu.set(false)}
+        />
       </If>
     </View>
   );

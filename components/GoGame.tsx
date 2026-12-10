@@ -7,7 +7,6 @@ import {
   Text,
   untracked,
   View,
-  type Accessor,
 } from "nsh";
 import { GuideStrip } from "./Guide";
 import {
@@ -23,7 +22,7 @@ import {
 } from "../lib/clock";
 import { Board } from "./Board";
 import { MenuPanel } from "./Menu";
-import { C, PressButton, StoneDot } from "./ui";
+import { C, GameHeader, PressButton, StoneDot } from "./ui";
 import {
   GO_KOMI,
   createGoBoard,
@@ -43,7 +42,6 @@ import {
   MOVE_SECONDS,
   outcomeForWinner,
   formatDuration,
-  type GameRecord,
   type Outcome,
 } from "../lib/score";
 import type { Difficulty, Mode, Player } from "../lib/gomoku";
@@ -87,18 +85,15 @@ export function GoGame(props: {
   helpOpen: boolean;
   score: number;
   best: number;
-  streak: number;
   win: number;
   loss: number;
   draw: number;
-  history: GameRecord[];
   onSnapshot: (game: SavedGame | null) => void;
   onFinish: (finish: GoFinish) => void;
   onRecord: (record: RecordInput) => void;
   onHome: () => void;
   onExit: () => void;
   onHelp: () => void;
-  onClear: () => void;
   onSound: () => void;
   onMode: (mode: Mode) => void;
   onLevel: (level: Difficulty) => void;
@@ -717,7 +712,7 @@ export function GoGame(props: {
 
     thinking.set(true);
     const r = round();
-    const delay = md === "aiai" ? 1900 : 240;
+    const delay = md === "aiai" ? 1900 : 80;
     const timer = setTimeout(() => {
       if (untracked(() => round()) !== r) return;
       if (untracked(() => over()) !== null) return;
@@ -746,7 +741,6 @@ export function GoGame(props: {
           untracked(() => turn()),
           untracked(() => level()),
           untracked(() => ko()),
-          { deadlineMs: md === "aiai" ? 900 : 1250 },
         );
       } catch {
         choice = null;
@@ -854,18 +848,33 @@ export function GoGame(props: {
     const active = timed();
     untracked(() => clock.update((c) => ({ ...c, lastAt: Date.now() })));
     if (!active) return;
-    const timer = setInterval(
-      () =>
-        untracked(() => {
-          const r = tickClock(clock(), Date.now());
-          clock.set(r.clock);
-          leftMs.set(remainingMs(sideOf(r.clock, r.clock.turn)));
-          if (r.timeout !== null) timeoutLoss(r.timeout);
-        }),
-      100,
-    );
+    let timer: number | undefined;
+    const step = () => {
+      let finished = false;
+      let wait = 1000;
+      untracked(() => {
+        const r = tickClock(clock(), Date.now());
+        clock.set(r.clock);
+        const rem = remainingMs(sideOf(r.clock, r.clock.turn));
+        leftMs.set(rem);
+        if (r.timeout !== null) {
+          finished = true;
+          timeoutLoss(r.timeout);
+        } else {
+          const nextSecMs = Math.floor((rem - 1) / 1000) * 1000;
+          wait = Math.max(50, Math.min(1000, rem - nextSecMs));
+        }
+      });
+      if (!finished) timer = setTimeout(step, wait);
+    };
+    const initRem = untracked(() => {
+      const c = clock();
+      return remainingMs(sideOf(c, c.turn));
+    });
+    const initNext = Math.floor((Math.max(1, initRem) - 1) / 1000) * 1000;
+    timer = setTimeout(step, Math.max(50, Math.min(1000, initRem - initNext)));
     return () => {
-      clearInterval(timer);
+      if (timer !== undefined) clearTimeout(timer);
       untracked(() => {
         const r = tickClock(clock(), Date.now());
         clock.set(r.clock);
@@ -899,45 +908,20 @@ export function GoGame(props: {
         paddingHorizontal: 14,
       }}
     >
-      {/* 标题栏 */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "flex-end",
-          justifyContent: "space-between",
-          paddingTop: 12,
-        }}
-      >
-        <View>
-          <Text
-            style={{
-              fontSize: 25,
-              fontWeight: "700",
-              color: C.ink,
-              letterSpacing: 2,
-            }}
-          >
-            围棋
-          </Text>
-          <Text
-            style={{
-              fontSize: 10,
-              fontWeight: "600",
-              color: C.muted,
-              letterSpacing: 1.8,
-              marginTop: 3,
-            }}
-          >
-            {MODE_NAME[mode()]} · {LEVEL_NAME[level()]} · {size()} 路 · 贴{" "}
-            {GO_KOMI} 点
-          </Text>
-        </View>
-        <PressButton
-          label="菜单"
-          testID="open-menu"
-          onPress={() => menu.set(true)}
-        />
-      </View>
+      {/* 统一顶部栏 */}
+      <GameHeader
+        kind="go"
+        subtitle={`${MODE_NAME[mode()]}${mode() !== "pvp" ? ` · ${LEVEL_NAME[level()]}` : ""} · ${size()} 路 · 贴 ${GO_KOMI} 点`}
+        onBack={props.onHome}
+        onHelp={props.onHelp}
+        onMenu={() => menu.set(true)}
+        backTestID="game-back"
+        helpTestID="game-help"
+        menuTestID="open-menu"
+        compact
+      />
+
+      <GuideStrip kind="go" defaultOpen={false} compact />
 
       {/* 状态条 */}
       <View
@@ -946,15 +930,15 @@ export function GoGame(props: {
           alignItems: "center",
           justifyContent: "space-between",
           height: 22,
-          marginTop: 12,
-          marginBottom: 6,
+          marginTop: 6,
+          marginBottom: 4,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <StoneDot player={turn()} size={13} dim={over() !== null} />
           <Text
             style={{
-              fontSize: 14.5,
+              fontSize: 14,
               lineHeight: 20,
               fontWeight: "600",
               color: C.ink,
@@ -975,13 +959,12 @@ export function GoGame(props: {
         </Text>
       </View>
 
-      <GuideStrip kind="go" />
       <If when={limitOn() && mode() !== "aiai"}>
-        <View style={{ flexDirection: "row", gap: 12, marginVertical: 6 }}>
-          <Text testID="go-clock-black" style={{ color: C.ink, fontSize: 14 }}>
+        <View style={{ flexDirection: "row", gap: 12, marginBottom: 4 }}>
+          <Text testID="go-clock-black" style={{ color: C.ink, fontSize: 13 }}>
             黑 {formatClock(clock().p1, control)}
           </Text>
-          <Text testID="go-clock-white" style={{ color: C.ink, fontSize: 14 }}>
+          <Text testID="go-clock-white" style={{ color: C.ink, fontSize: 13 }}>
             白 {formatClock(clock().p2, control)}
           </Text>
         </View>
@@ -1069,9 +1052,9 @@ export function GoGame(props: {
           justifyContent: "center",
           paddingVertical: 6,
         }}
-        onLayout={(bounds) => {
-          const w = bounds.size.width;
-          const h = bounds.size.height;
+        onLayout={(e) => {
+          const w = e.bounds.size.width;
+          const h = e.bounds.size.height;
           const s = Math.max(0, Math.floor(Math.min(w, h, 620)));
           if (s !== boardSize()) boardSize.set(s);
         }}
@@ -1096,7 +1079,6 @@ export function GoGame(props: {
 
             {/* 轻提示 */}
             <View
-              pointerEvents="none"
               style={{
                 position: "absolute",
                 top: 10,
@@ -1107,6 +1089,7 @@ export function GoGame(props: {
                 transform: [{ translateY: notice() === null ? -6 : 0 }],
                 transitionProperty: "transform, opacity",
                 transitionDuration: 220,
+                pointerEvents: "none",
               }}
             >
               <View
@@ -1302,6 +1285,7 @@ export function GoGame(props: {
             alignItems: "center",
             justifyContent: "center",
             padding: 16,
+            zIndex: 25,
           }}
         >
           <View
@@ -1454,37 +1438,26 @@ export function GoGame(props: {
           kind="go"
           score={props.score}
           best={props.best}
-          streak={props.streak}
           win={props.win}
           loss={props.loss}
           draw={props.draw}
-          history={props.history}
           mode={mode()}
           level={level()}
           limitOn={limitOn()}
           soundOn={props.soundOn}
           goSize={size()}
-          moveCount={moves().length}
-          paused={paused()}
-          reviewAt={reviewAt()}
           canSaveRecord={moves().length > 0}
           onMode={changeMode}
           onLevel={changeLevel}
           onLimit={changeLimit}
           onSound={props.onSound}
           onGoSize={changeSize}
+          onRestart={reset}
           onHome={props.onHome}
-          onHelp={() => {
-            props.onHelp();
-          }}
+          onHelp={props.onHelp}
           onExit={props.onExit}
-          onClear={props.onClear}
           onClose={() => menu.set(false)}
           onSaveRecord={saveRecord}
-          onTogglePause={togglePause}
-          onStepBack={stepBack}
-          onStepForward={stepForward}
-          onReplay={startReplay}
         />
       </If>
     </View>

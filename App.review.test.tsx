@@ -33,9 +33,8 @@ test("军棋恢复双人对局先遮盖，结束前禁止公开保存棋谱", as
   expect(app.shows("id:junqi-handoff")).toBe(true);
   await app.press("id:junqi-handoff");
   expect(app.shows("id:extra-cell-0")).toBe(true);
-  expect(app.enabled("id:extra-record")).toBe(false);
   await app.press("id:extra-menu");
-  expect(app.enabled("id:extra-save")).toBe(false);
+  expect(app.enabled("id:menu-save-record")).toBe(false);
 });
 
 test("旧版未结束军棋棋谱不会公开暗子，结束棋谱仍可查看", async () => {
@@ -58,8 +57,8 @@ test("旧版未结束军棋棋谱不会公开暗子，结束棋谱仍可查看",
     clock: {},
     storage: { "gomoku.records.v1": JSON.stringify([ongoing, ended]) },
   });
-  await app.waitFor("id:home-records");
-  await app.press("id:home-records");
+  await app.waitFor("id:nav-vault");
+  await app.press("id:nav-vault");
   await app.press(`id:record-open-${ongoing.id}`);
   expect(app.shows("id:extra-cell-0")).toBe(false);
   expect(app.shows("id:record-junqi-hidden")).toBe(true);
@@ -74,7 +73,7 @@ test("军棋AI 观战开局自动行棋，无需玩家布阵", async () => {
   await app.press("id:home-aiai");
   await app.waitFor("id:junqi-screen");
   expect(app.shows("id:junqi-ready")).toBe(false);
-  await app.clock.runFor(1000);
+  await app.clock!.runFor(1000);
   expect(app.texts().some((t) => t.includes("玩家2"))).toBe(true);
 });
 
@@ -82,17 +81,17 @@ test("对战AI悔棋撤回双方加秒和手数，不返还已经用掉的时间
   const app = await open("./App.tsx", { storage: {}, clock: {} });
   await app.press("id:seg-game-chess");
   await app.press("id:home-new");
-  await app.clock.runFor(2000);
+  await app.clock!.runFor(2000);
   await app.press("id:extra-cell-52");
   await app.press("id:extra-cell-36");
-  await app.clock.runFor(500);
+  await app.clock!.runFor(500);
   await app.press("id:extra-undo");
   await app.press("id:extra-back");
   const saved = JSON.parse(app.storage()["gomoku.game.v1"]);
   expect(saved.actions.length).toBe(0);
   expect(saved.clock.moveNo).toBe(0);
   expect(saved.clock.p1.mainMs <= 15 * 60_000 - 2000).toBe(true);
-  expect(saved.clock.p2.mainMs <= 15 * 60_000 - 450).toBe(true);
+  expect(saved.clock.p2.mainMs <= 15 * 60_000 - 100).toBe(true);
 });
 
 test("不限时国际象棋走子后能从存档继续，模式名称明确区分", async () => {

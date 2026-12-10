@@ -85,7 +85,14 @@ export function createJunqi(): JunqiState {
   }
   return { board, turn: 1, revealed: [], result: null, ply: 0, quiet: 0 };
 }
-function neighbors(i: number): number[] {
+const IS_CAMP = new Uint8Array(60);
+for (const i of JUNQI_CAMPS) IS_CAMP[i] = 1;
+const IS_HQ = new Uint8Array(60);
+for (const i of JUNQI_HQ) IS_HQ[i] = 1;
+const IS_TRACK = new Uint8Array(60);
+for (let i = 0; i < 60; i++) if (track(i)) IS_TRACK[i] = 1;
+
+const NEIGHBORS_TABLE: Int8Array[] = Array.from({ length: 60 }, (_, i) => {
   const x = i % 5,
     y = Math.floor(i / 5),
     out: number[] = [];
@@ -99,59 +106,81 @@ function neighbors(i: number): number[] {
       if ((y === 5 && ny === 6) || (y === 6 && ny === 5)) {
         if (dx || ![0, 2, 4].includes(x)) continue;
       }
-      if (dx && dy && !JUNQI_CAMPS.includes(i) && !JUNQI_CAMPS.includes(j))
-        continue;
+      if (dx && dy && !IS_CAMP[i] && !IS_CAMP[j]) continue;
       out.push(j);
     }
-  return out;
+  return Int8Array.from(out);
+});
+
+/** 任意两格是否直接相连（用于铁路直线移动校验）。 */
+const ADJ_MATRIX = new Uint8Array(60 * 60);
+for (let i = 0; i < 60; i++) {
+  const nbs = NEIGHBORS_TABLE[i];
+  for (let k = 0; k < nbs.length; k++) ADJ_MATRIX[i * 60 + nbs[k]] = 1;
 }
+
 export function junqiMoves(s: JunqiState, from: number): number[] {
+  const piece = s.board[from];
+  const rank = Math.abs(piece);
   if (
     s.result ||
-    owner(s.board[from]) !== s.turn ||
-    JUNQI_HQ.includes(from) ||
-    [11, 12].includes(Math.abs(s.board[from]))
+    owner(piece) !== s.turn ||
+    IS_HQ[from] ||
+    rank === 11 ||
+    rank === 12
   )
     return [];
-  const out = new Set(neighbors(from));
-  if (track(from)) {
-    if (Math.abs(s.board[from]) === 1) {
-      const seen = new Set([from]),
-        queue = [from];
-      for (let n = 0; n < queue.length; n++)
-        for (const to of neighbors(queue[n])) {
-          if (
-            !track(to) ||
-            seen.has(to) ||
-            (Math.abs(to - queue[n]) !== 1 && Math.abs(to - queue[n]) !== 5)
-          )
-            continue;
-          seen.add(to);
-          out.add(to);
-          if (!s.board[to]) queue.push(to);
+
+  const reached = new Uint8Array(60);
+  const nbs = NEIGHBORS_TABLE[from];
+  for (let k = 0; k < nbs.length; k++) reached[nbs[k]] = 1;
+
+  if (IS_TRACK[from]) {
+    if (rank === 1) {
+      const seen = new Uint8Array(60);
+      const queue = new Int8Array(60);
+      let head = 0,
+        tail = 0;
+      seen[from] = 1;
+      queue[tail++] = from;
+      while (head < tail) {
+        const cur = queue[head++];
+        const adj = NEIGHBORS_TABLE[cur];
+        for (let k = 0; k < adj.length; k++) {
+          const to = adj[k];
+          const diff = Math.abs(to - cur);
+          if (!IS_TRACK[to] || seen[to] || (diff !== 1 && diff !== 5)) continue;
+          seen[to] = 1;
+          reached[to] = 1;
+          if (!s.board[to]) queue[tail++] = to;
         }
+      }
     } else {
       for (const d of [-1, 1, -5, 5]) {
         let prev = from;
         for (
           let to = from + d;
-          to >= 0 && to < 60 && track(to) && neighbors(prev).includes(to);
+          to >= 0 && to < 60 && IS_TRACK[to] && ADJ_MATRIX[prev * 60 + to];
           to += d
         ) {
           if (Math.abs(d) === 1 && Math.floor(to / 5) !== Math.floor(from / 5))
             break;
-          out.add(to);
+          reached[to] = 1;
           if (s.board[to]) break;
           prev = to;
         }
       }
     }
   }
-  return [...out].filter(
-    (to) =>
-      owner(s.board[to]) !== s.turn &&
-      !(s.board[to] && JUNQI_CAMPS.includes(to)),
-  );
+
+  const out: number[] = [];
+  for (let to = 0; to < 60; to++) {
+    if (!reached[to]) continue;
+    if (owner(s.board[to]) === s.turn) continue;
+    if (s.board[to] && IS_CAMP[to]) continue;
+    out.push(to);
+  }
+  return out;
 }
 export function moveJunqi(
   s: JunqiState,
@@ -201,22 +230,38 @@ export function junqiAi(
   level: Difficulty,
 ): { from: number; to: number } | null {
   const all: { from: number; to: number; score: number }[] = [];
+  const tactical = level === "hard" || level === "hell";
   // Decisions use only visible information, never the hidden rank of an enemy.
-  for (let from = 0; from < 60; from++)
-    if (owner(s.board[from]) === s.turn)
-      for (const to of junqiMoves(s, from)) {
-        const advance =
-          (Math.floor(from / 5) - Math.floor(to / 5)) * (s.turn === 1 ? 1 : -1);
-        all.push({
-          from,
-          to,
-          score:
-            advance +
-            (!s.board[to] ? 0 : s.revealed.includes(to) ? 20 : 3) +
-            (JUNQI_CAMPS.includes(to) ? 0.5 : 0) +
-            Math.random(),
-        });
+  for (let from = 0; from < 60; from++) {
+    if (owner(s.board[from]) !== s.turn) continue;
+    const myRank = Math.abs(s.board[from]);
+    const moves = junqiMoves(s, from);
+    for (let k = 0; k < moves.length; k++) {
+      const to = moves[k];
+      const toRow = Math.floor(to / 5);
+      const advance = (Math.floor(from / 5) - toRow) * (s.turn === 1 ? 1 : -1);
+      const hasEnemy = s.board[to] !== 0;
+      const enemyBackRows = s.turn === 1 ? toRow <= 1 : toRow >= 10;
+      let score =
+        advance +
+        (!hasEnemy ? 0 : s.revealed.includes(to) ? 28 : 3) +
+        (IS_CAMP[to] ? 1.5 : 0) +
+        Math.random() * (tactical ? 0.4 : 1);
+
+      if (tactical) {
+        // 仅依据己方军衔与可见位置做战术取舍（绝不偷看敌方暗子）
+        if (hasEnemy && enemyBackRows) {
+          // 敌后两排常见地雷：优先用工兵探雷，避免司令/军长盲撞
+          if (myRank === 1) score += 6;
+          else if (myRank >= 7 && myRank <= 9 && !s.revealed.includes(to))
+            score -= 5;
+        }
+        if (IS_CAMP[to] && myRank >= 6 && myRank <= 9) score += 2.2;
+        if (IS_CAMP[from] && !hasEnemy && advance <= 0) score -= 1.2;
       }
+      all.push({ from, to, score });
+    }
+  }
   if (!all.length) return null;
   return level === "easy"
     ? all[Math.floor(Math.random() * all.length)]

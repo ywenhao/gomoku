@@ -1,11 +1,11 @@
 import { Scroll, Text, View, computed, effect, signal, untracked } from "nsh";
 import { MultiBoard } from "./MultiBoard";
 import { replayMatch, createMatch, type ExtraKind } from "../lib/multigame";
-import { MODE_LABELS, gameMeta, gameName } from "../lib/catalog";
+import { GAMES, MODE_LABELS, gameName } from "../lib/catalog";
 import { Board } from "./Board";
-import { C, ConfirmButton, PressButton } from "./ui";
+import { C, ConfirmButton, GameBadge, PressButton } from "./ui";
 import { recordMoveCount, type StoredRecord } from "../lib/records";
-import { boardFromMoves, type Difficulty } from "../lib/gomoku";
+import { boardFromMoves, type Difficulty, type GameKind } from "../lib/gomoku";
 import { createGoBoard, goStars, goStateFromMoves } from "../lib/go";
 import { formatStamp } from "../lib/score";
 
@@ -34,7 +34,8 @@ function modeLabel(record: StoredRecord): string {
 function playerLabel(record: StoredRecord, player: number): string {
   if (record.game === "chess") return player === 1 ? "白棋" : "黑棋";
   if (record.game === "xiangqi") return player === 1 ? "红方" : "黑方";
-  if (record.game === "connect6") return player === 1 ? "黑棋" : "白棋";
+  if (record.game === "connect6" || record.game === "gomoku" || record.game === "go")
+    return player === 1 ? "黑棋" : "白棋";
   return `玩家${player}`;
 }
 
@@ -58,20 +59,20 @@ function Header(props: {
       <View style={{ flex: 1 }}>
         <Text
           style={{
-            fontSize: 24,
+            fontSize: 22,
             fontWeight: "700",
             color: C.ink,
-            letterSpacing: 2,
+            letterSpacing: 1.5,
           }}
         >
           {props.title}
         </Text>
         <Text
           style={{
-            fontSize: 10,
+            fontSize: 10.5,
             fontWeight: "600",
             color: C.muted,
-            letterSpacing: 1.6,
+            letterSpacing: 1.2,
             marginTop: 3,
           }}
         >
@@ -81,6 +82,7 @@ function Header(props: {
       <PressButton
         label={props.back}
         testID={props.testID}
+        size="small"
         onPress={props.onBack}
       />
     </View>
@@ -88,8 +90,8 @@ function Header(props: {
 }
 
 function RecordRow(props: { record: StoredRecord; onOpen: () => void }) {
-  const go = props.record.game === "go";
-  const count = recordMoveCount(props.record);
+  const go = computed(() => props.record.game === "go");
+  const count = computed(() => recordMoveCount(props.record));
   return (
     <View
       role="button"
@@ -109,37 +111,18 @@ function RecordRow(props: { record: StoredRecord; onOpen: () => void }) {
       }}
       activeStyle={{ opacity: 0.7 }}
     >
-      <View
-        style={{
-          width: 34,
-          height: 34,
-          borderRadius: 10,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: go ? "rgba(47,122,88,0.10)" : "rgba(58,40,22,0.06)",
-        }}
-      >
-        <Text
-          style={{
-            fontSize: 12,
-            fontWeight: "700",
-            color: go ? "#2f7a58" : C.ink,
-          }}
-        >
-          {gameMeta(props.record.game).glyph}
-        </Text>
-      </View>
+      <GameBadge kind={props.record.game} size={34} />
       <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ fontSize: 12.5, fontWeight: "600", color: C.ink }}>
+        <Text style={{ fontSize: 13, fontWeight: "600", color: C.ink }}>
           {props.record.name}
         </Text>
-        <Text style={{ fontSize: 10, color: C.muted }}>
+        <Text style={{ fontSize: 10.5, color: C.muted }}>
           {modeLabel(props.record)} · {LEVEL_NAME[props.record.level]} ·{" "}
-          {go ? `${props.record.goSize ?? 19} 路 · ` : ""}
-          {count} 手 · {formatStamp(props.record.savedAt)}
+          {go() ? `${props.record.goSize ?? 19} 路 · ` : ""}
+          {count()} 手 · {formatStamp(props.record.savedAt)}
         </Text>
       </View>
-      <Text style={{ fontSize: 11, color: C.muted }}>查看 ›</Text>
+      <Text style={{ fontSize: 11, color: C.muted }}>回放 ›</Text>
     </View>
   );
 }
@@ -149,15 +132,15 @@ function RecordView(props: {
   onBack: () => void;
   onDelete: () => void;
 }) {
-  const total = recordMoveCount(props.record);
-  const step = signal(total);
+  const total = computed(() => recordMoveCount(props.record));
+  const step = signal(recordMoveCount(props.record));
   const playing = signal(false);
   const boardSize = signal(0);
-  const go = props.record.game === "go";
-  const size = (props.record.goSize ?? 19) as 9 | 13 | 19;
-  const checkerPlayers = props.record.checkerPlayers ?? 2;
+  const go = computed(() => props.record.game === "go");
+  const hasActions = computed(() => !!props.record.actions);
+  const size = computed(() => (props.record.goSize ?? 19) as 9 | 13 | 19);
+  const checkerPlayers = computed(() => props.record.checkerPlayers ?? 2);
 
-  // 切换到另一份棋谱时回到终局
   let lastId = props.record.id;
   effect(() => {
     if (props.record.id === lastId) return;
@@ -167,27 +150,27 @@ function RecordView(props: {
   });
 
   const goView = computed(() => {
-    const at = Math.max(0, Math.min(step(), total));
+    const at = Math.max(0, Math.min(step(), total()));
     return (props.record.goMoves ?? []).slice(0, at);
   });
   const gomokuView = computed(() => {
-    const at = Math.max(0, Math.min(step(), total));
+    const at = Math.max(0, Math.min(step(), total()));
     return props.record.moves.slice(0, at);
   });
 
   const board = computed(() => {
-    if (go) {
-      const state = goStateFromMoves(size, goView());
-      return state?.board ?? createGoBoard(size);
+    if (go()) {
+      const state = goStateFromMoves(size(), goView());
+      return state?.board ?? createGoBoard(size());
     }
     return boardFromMoves(gomokuView());
   });
 
   const last = computed(() => {
-    if (go) {
+    if (go()) {
       const list = goView();
       const m = list[list.length - 1];
-      return !m || m.pass ? -1 : m.y * size + m.x;
+      return !m || m.pass ? -1 : m.y * size() + m.x;
     }
     const list = gomokuView();
     const m = list[list.length - 1];
@@ -196,21 +179,21 @@ function RecordView(props: {
 
   const actionMatch = computed(() => {
     if (!props.record.actions) return null;
-    const at = Math.max(0, Math.min(step(), total));
+    const at = Math.max(0, Math.min(step(), total()));
     return (
       replayMatch(
         props.record.game as ExtraKind,
         props.record.actions.slice(0, at),
         props.record.initialBoard,
-        checkerPlayers,
-      ) ?? createMatch(props.record.game as ExtraKind, checkerPlayers)
+        checkerPlayers(),
+      ) ?? createMatch(props.record.game as ExtraKind, checkerPlayers())
     );
   });
 
   const next = computed(() => {
     if (props.record.actions) return actionMatch()?.state.turn ?? 1;
-    const list = go ? (props.record.goMoves ?? []) : props.record.moves;
-    const at = Math.max(0, Math.min(step(), total));
+    const list = go() ? (props.record.goMoves ?? []) : props.record.moves;
+    const at = Math.max(0, Math.min(step(), total()));
     if (at === 0) return 1;
     return (list[at - 1] as { p: 1 | 2 }).p === 1 ? 2 : 1;
   });
@@ -219,7 +202,7 @@ function RecordView(props: {
     if (!playing()) return;
     const timer = setInterval(() => {
       const at = untracked(() => step());
-      const all = untracked(() => total);
+      const all = untracked(() => total());
       if (at >= all) {
         playing.set(false);
         return;
@@ -234,107 +217,24 @@ function RecordView(props: {
       playing.set(false);
       return;
     }
-    if (step() >= total) step.set(0);
+    if (step() >= total()) step.set(0);
     playing.set(true);
   }
 
-  if (props.record.actions)
-    return (
-      <Scroll
-        testID="record-view"
-        style={{ flex: 1, width: "100%" }}
-        contentStyle={{ padding: 16, alignItems: "center" }}
-      >
-        <View
-          style={{ width: "100%", maxWidth: 540, gap: 10 }}
-          onLayout={(e) =>
-            boardSize.set(Math.max(200, Math.min(500, e.size.width)))
-          }
-        >
-          <Text style={{ fontSize: 22, color: C.ink }}>
-            {props.record.name}
-          </Text>
-          <PressButton
-            label="返回棋谱库"
-            testID="record-back"
-            onPress={props.onBack}
-          />
-          <Text testID="record-step" style={{ color: C.muted }}>
-            第 {step()} / {total} 步 · {gameName(props.record.game)} ·
-            复盘公开双方棋子
-          </Text>
-          <If
-            when={
-              props.record.game !== "junqi" ||
-              props.record.mode === "aiai" ||
-              props.record.result !== undefined
-            }
-            else={
-              <Text testID="record-junqi-hidden" style={{ color: C.muted }}>
-                未结束的军棋棋谱暂不公开，避免泄露暗子。
-              </Text>
-            }
-          >
-            <MultiBoard
-              match={() => actionMatch()!}
-              size={() => boardSize() || 340}
-              selected={() => -1}
-              targets={() => []}
-              onCell={() => {}}
-              disabled
-              reveal
-            />
-          </If>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <PressButton
-              label="第一手"
-              testID="record-first"
-              onPress={() => {
-                playing.set(false);
-                step.set(0);
-              }}
-            />
-            <PressButton
-              label="上一步"
-              testID="record-prev"
-              disabled={step() === 0}
-              onPress={() => {
-                playing.set(false);
-                step.update((v) => v - 1);
-              }}
-            />
-            <PressButton
-              label={playing() ? "暂停" : "播放"}
-              testID="record-play"
-              onPress={togglePlay}
-            />
-            <PressButton
-              label="下一步"
-              testID="record-next"
-              disabled={step() >= total}
-              onPress={() => {
-                playing.set(false);
-                step.update((v) => v + 1);
-              }}
-            />
-            <PressButton
-              label="最后一手"
-              testID="record-last"
-              onPress={() => {
-                playing.set(false);
-                step.set(total);
-              }}
-            />
-          </View>
-          <ConfirmButton
-            label="删除棋谱"
-            confirmLabel="确认删除"
-            testID="record-delete"
-            onConfirm={props.onDelete}
-          />
-        </View>
-      </Scroll>
-    );
+  const canReveal = computed(
+    () =>
+      props.record.game !== "junqi" ||
+      props.record.mode === "aiai" ||
+      props.record.result !== undefined,
+  );
+
+  const boardAspect = computed(() =>
+    props.record.game === "junqi"
+      ? 12 / 5
+      : props.record.game === "xiangqi"
+        ? 10 / 9
+        : 1,
+  );
 
   return (
     <View
@@ -342,37 +242,60 @@ function RecordView(props: {
       style={{
         flex: 1,
         width: "100%",
-        maxWidth: 560,
+        maxWidth: 580,
         paddingHorizontal: 14,
       }}
     >
       <View
         style={{
           flexDirection: "row",
-          alignItems: "flex-end",
+          alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
-          paddingTop: 12,
+          paddingTop: 10,
         }}
       >
-        <View style={{ flex: 1 }}>
-          <Text
-            style={{
-              fontSize: 20,
-              fontWeight: "700",
-              color: C.ink,
-              letterSpacing: 1,
-            }}
-          >
-            {props.record.name}
-          </Text>
-          <Text style={{ fontSize: 10, color: C.muted, marginTop: 3 }}>
-            {modeLabel(props.record)} · {LEVEL_NAME[props.record.level]} ·{" "}
-            {go ? `${size} 路 · ` : "15 路 · "}
-            {total} 手{props.record.result ? ` · ${props.record.result}` : ""}
-          </Text>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 9,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          <GameBadge kind={props.record.game} size={32} />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text
+              style={{
+                fontSize: 18,
+                fontWeight: "700",
+                color: C.ink,
+                numberOfLines: 1,
+              }}
+            >
+              {props.record.name}
+            </Text>
+            <Text
+              style={{
+                fontSize: 10.5,
+                color: C.muted,
+                marginTop: 2,
+                numberOfLines: 1,
+              }}
+            >
+              {modeLabel(props.record)} · {LEVEL_NAME[props.record.level]} ·{" "}
+              {go() ? `${size()} 路 · ` : props.record.game === "gomoku" ? "15 路 · " : ""}
+              {total()} 手{props.record.result ? ` · ${props.record.result}` : ""}
+            </Text>
+          </View>
         </View>
-        <PressButton label="列表" testID="record-back" onPress={props.onBack} />
+        <PressButton
+          label="返回列表"
+          testID="record-back"
+          size="small"
+          onPress={props.onBack}
+        />
       </View>
 
       <View
@@ -381,25 +304,30 @@ function RecordView(props: {
           alignItems: "center",
           justifyContent: "space-between",
           height: 22,
-          marginTop: 9,
+          marginTop: 8,
           marginBottom: 4,
         }}
       >
         <Text
+          testID="record-step"
           style={{
             fontSize: 12.5,
             fontWeight: "600",
-            color: playing() ? "#2f7a58" : C.ink,
+            color: playing() ? C.success : C.ink,
           }}
         >
           {playing()
-            ? "自动回放中…"
-            : step() === total
-              ? "终局局面"
-              : `回看第 ${step()} / ${total} 手`}
+            ? `自动回放中 · 第 ${step()} / ${total()} ${hasActions() ? "步" : "手"}`
+            : step() === total()
+              ? hasActions()
+                ? `第 ${step()} / ${total()} 步 · 终局局面`
+                : "终局局面"
+              : hasActions()
+                ? `第 ${step()} / ${total()} 步 · ${gameName(props.record.game)}`
+                : `回看第 ${step()} / ${total()} 手`}
         </Text>
         <Text style={{ fontSize: 11, color: C.muted }}>
-          {step() < total
+          {step() < total()
             ? `下一手：${playerLabel(props.record, next())}`
             : formatStamp(props.record.savedAt)}
         </Text>
@@ -408,41 +336,84 @@ function RecordView(props: {
       <View
         style={{
           flex: 1,
+          minHeight: 0,
           alignItems: "center",
           justifyContent: "center",
-          paddingVertical: 5,
+          paddingVertical: 4,
         }}
-        onLayout={(bounds) => {
-          const w = bounds.size.width;
-          const h = bounds.size.height;
-          const s = Math.max(0, Math.floor(Math.min(w, h, 560)));
+        onLayout={(e) => {
+          const w = e.bounds.size.width;
+          const h = e.bounds.size.height;
+          const s = Math.max(
+            0,
+            Math.floor(Math.min(w, h / boardAspect(), 540)),
+          );
           if (s !== boardSize()) boardSize.set(s);
         }}
       >
-        <If when={boardSize() > 0}>
-          <View style={{ width: boardSize(), height: boardSize() }}>
-            <Board
-              size={boardSize}
-              n={go ? size : 15}
-              stars={go ? goStars(size) : undefined}
-              board={board}
-              last={last}
-              winLine={() => []}
-              hover={() => -1}
-              canPlay={() => false}
-              turn={() => (next() === 2 ? 2 : 1)}
-              onPlay={() => {}}
-              setHover={() => {}}
-              clearHover={() => {}}
-            />
-          </View>
+        <If
+          when={canReveal()}
+          else={
+            <View
+              style={{
+                padding: 20,
+                borderRadius: 14,
+                backgroundColor: C.panel,
+                borderWidth: 1,
+                borderColor: C.line,
+                alignItems: "center",
+              }}
+            >
+              <Text
+                testID="record-junqi-hidden"
+                style={{ color: C.muted, fontSize: 13 }}
+              >
+                未结束的军棋棋谱暂不公开，避免泄露暗子。
+              </Text>
+            </View>
+          }
+        >
+          <If when={boardSize() > 0}>
+            <If
+              when={hasActions()}
+              else={
+                <View style={{ width: boardSize(), height: boardSize() }}>
+                  <Board
+                    size={boardSize}
+                    n={go() ? size() : 15}
+                    stars={go() ? goStars(size()) : undefined}
+                    board={board}
+                    last={last}
+                    winLine={() => []}
+                    hover={() => -1}
+                    canPlay={() => false}
+                    turn={() => (next() === 2 ? 2 : 1)}
+                    onPlay={() => {}}
+                    setHover={() => {}}
+                    clearHover={() => {}}
+                  />
+                </View>
+              }
+            >
+              <MultiBoard
+                match={() => actionMatch()!}
+                size={boardSize}
+                selected={() => -1}
+                targets={() => []}
+                onCell={() => {}}
+                disabled
+                reveal
+              />
+            </If>
+          </If>
         </If>
       </View>
 
-      <View style={{ flexDirection: "row", gap: 7, paddingBottom: 5 }}>
+      <View style={{ flexDirection: "row", gap: 6, paddingBottom: 6 }}>
         <PressButton
           label="起点"
           testID="record-first"
+          size="small"
           onPress={() => {
             playing.set(false);
             step.set(0);
@@ -453,6 +424,7 @@ function RecordView(props: {
         <PressButton
           label="上一步"
           testID="record-prev"
+          size="small"
           onPress={() => {
             playing.set(false);
             step.set(Math.max(0, step() - 1));
@@ -463,6 +435,7 @@ function RecordView(props: {
         <PressButton
           label={playing() ? "暂停" : "播放"}
           testID="record-play"
+          size="small"
           onPress={togglePlay}
           tone="primary"
           grow
@@ -470,21 +443,23 @@ function RecordView(props: {
         <PressButton
           label="下一步"
           testID="record-next"
+          size="small"
           onPress={() => {
             playing.set(false);
-            step.set(Math.min(total, step() + 1));
+            step.set(Math.min(total(), step() + 1));
           }}
-          disabled={step() >= total}
+          disabled={step() >= total()}
           grow
         />
         <PressButton
           label="终点"
           testID="record-last"
+          size="small"
           onPress={() => {
             playing.set(false);
-            step.set(total);
+            step.set(total());
           }}
-          disabled={step() >= total}
+          disabled={step() >= total()}
           grow
         />
       </View>
@@ -494,6 +469,7 @@ function RecordView(props: {
           label="删除这份棋谱"
           confirmLabel="再点一次，确认删除"
           testID="record-delete"
+          size="small"
           onConfirm={props.onDelete}
         />
       </View>
@@ -501,16 +477,37 @@ function RecordView(props: {
   );
 }
 
-/** 棋谱库：手动保存的五子棋 / 围棋整局棋，逐步或自动回放。 */
+/** 棋谱库：手动保存的全部棋类整局棋，支持按棋种筛选、逐步或自动回放。 */
 export function Records(props: {
   records: readonly StoredRecord[];
   onDelete: (id: string) => void;
   onBack: () => void;
+  embedded?: boolean;
+  onActiveChange?: (viewing: boolean) => void;
 }) {
   const selectedId = signal<string | null>(null);
+  const filter = signal<"all" | GameKind>("all");
   const selected = computed(
     () => props.records.find((r) => r.id === selectedId()) ?? null,
   );
+
+  effect(() => {
+    const viewing = selected() !== null;
+    props.onActiveChange?.(viewing);
+    return () => props.onActiveChange?.(false);
+  });
+
+  const presentKinds = computed(() => {
+    const seen = new Set<GameKind>();
+    for (const r of props.records) seen.add(r.game);
+    return GAMES.filter((g) => seen.has(g.kind));
+  });
+
+  const filtered = computed(() => {
+    const f = filter();
+    if (f === "all") return props.records;
+    return props.records.filter((r) => r.game === f);
+  });
 
   return (
     <If
@@ -523,54 +520,94 @@ export function Records(props: {
             flexGrow: 1,
             alignItems: "center",
             paddingHorizontal: 14,
+            paddingTop: props.embedded ? 10 : 0,
             paddingBottom: 26,
           }}
         >
-          <View style={{ width: "100%", maxWidth: 560 }}>
-            <Header
-              title="棋谱库"
-              sub={`手动保存的整局棋 · ${props.records.length} 份`}
-              back="返回"
-              testID="records-back"
-              onBack={props.onBack}
-            />
+          <View style={{ width: "100%", maxWidth: 620, gap: 10 }}>
+            <If when={!props.embedded}>
+              <Header
+                title="棋谱库"
+                sub={`手动保存的整局棋 · ${props.records.length} 份`}
+                back="返回"
+                testID="records-back"
+                onBack={props.onBack}
+              />
+            </If>
 
-            <Text
+            <View
               style={{
-                fontSize: 11.5,
-                lineHeight: 18,
-                color: C.muted,
-                marginTop: 12,
-                marginBottom: 10,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
               }}
             >
-              对局菜单和AI
-              观战控制栏都能保存棋谱。保存的是完整手顺，可以逐步回看、自动播放，
-              也可以在这里删除。棋谱与「继续游戏」互不影响。
-            </Text>
+              <Text style={{ fontSize: 12, color: C.muted }}>
+                共 {props.records.length} 份手动保存的整局棋谱
+              </Text>
+              <Text style={{ fontSize: 10.5, color: C.muted }}>
+                最多保留 60 份
+              </Text>
+            </View>
 
-            {props.records.length === 0 ? (
-              <View
-                style={{
-                  paddingVertical: 44,
-                  alignItems: "center",
-                  borderRadius: 15,
-                  borderWidth: 1,
-                  borderColor: C.line,
-                  backgroundColor: C.panel,
-                  gap: 5,
-                }}
-              >
-                <Text style={{ fontSize: 13, fontWeight: "600", color: C.ink }}>
-                  还没有保存的棋谱
-                </Text>
-                <Text style={{ fontSize: 11, color: C.muted }}>
-                  下完一局后打开菜单，点「保存棋谱」。
-                </Text>
+            <If when={presentKinds().length > 1}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <PressButton
+                  label="全部"
+                  testID="records-filter-all"
+                  size="small"
+                  tone={filter() === "all" ? "primary" : "subtle"}
+                  onPress={() => filter.set("all")}
+                />
+                <Each of={presentKinds()} key={(g) => g.kind}>
+                  {(g) => (
+                    <PressButton
+                      label={g().name}
+                      testID={`records-filter-${g().kind}`}
+                      size="small"
+                      tone={filter() === g().kind ? "primary" : "subtle"}
+                      onPress={() => filter.set(g().kind)}
+                    />
+                  )}
+                </Each>
               </View>
-            ) : (
+            </If>
+
+            <If
+              when={filtered().length > 0}
+              else={
+                <View
+                  style={{
+                    paddingVertical: 40,
+                    paddingHorizontal: 16,
+                    alignItems: "center",
+                    borderRadius: 15,
+                    borderWidth: 1,
+                    borderColor: C.line,
+                    backgroundColor: C.panel,
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    style={{ fontSize: 13.5, fontWeight: "600", color: C.ink }}
+                  >
+                    还没有保存的棋谱
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      color: C.muted,
+                      textAlign: "center",
+                      lineHeight: 18,
+                    }}
+                  >
+                    对局中打开「菜单」或结算时点击「保存棋谱」，即可在这里随时逐步回放。
+                  </Text>
+                </View>
+              }
+            >
               <View style={{ gap: 7 }}>
-                <Each of={props.records} key={(r) => r.id}>
+                <Each of={filtered()} key={(r) => r.id}>
                   {(item) => (
                     <RecordRow
                       record={item()}
@@ -579,18 +616,7 @@ export function Records(props: {
                   )}
                 </Each>
               </View>
-            )}
-
-            <Text
-              style={{
-                fontSize: 10,
-                lineHeight: 16,
-                color: C.muted,
-                marginTop: 14,
-              }}
-            >
-              棋谱保存在本机 storage 中，最多保留 60 份；删除后无法恢复。
-            </Text>
+            </If>
           </View>
         </Scroll>
       }

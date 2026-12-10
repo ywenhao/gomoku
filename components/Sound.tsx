@@ -1,5 +1,12 @@
-import { Video, View, effect, signal, type Accessor, type YNode } from "nsh";
-import { platform } from "nsh/device";
+import {
+  Video,
+  View,
+  effect,
+  platform,
+  signal,
+  type Accessor,
+  type VideoRef,
+} from "nsh";
 import { SOUND_NAMES, SOUND_SECONDS, type SoundName } from "../lib/sound";
 
 /**
@@ -18,7 +25,7 @@ function SoundPlayer(props: {
 }) {
   const playing = signal(false);
   const muted = signal(false);
-  let node: YNode | null = null;
+  let node: VideoRef | null = null;
   let watchdog: number | undefined;
   let unlockTimer: number | undefined;
   let realPlayed = false;
@@ -114,7 +121,6 @@ function SoundPlayer(props: {
       accessible={false}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      pointerEvents="none"
       style={{
         position: "absolute",
         left: 0,
@@ -122,6 +128,7 @@ function SoundPlayer(props: {
         width: 1,
         height: 1,
         opacity: 0.01,
+        pointerEvents: "none",
       }}
     />
   );
@@ -136,13 +143,13 @@ export function SoundBank(props: {
 }) {
   return (
     <View
-      pointerEvents="none"
       style={{
         position: "absolute",
         left: 0,
         top: 0,
         width: 1,
         height: 1,
+        pointerEvents: "none",
       }}
     >
       <Each of={SOUND_NAMES} key="index">

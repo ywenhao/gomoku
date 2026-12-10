@@ -147,8 +147,8 @@ function Cell(props: CellProps) {
         v() === 0 ? "空" : v() === 1 ? "黑棋" : "白棋"
       }`}
       onPress={() => props.onPlay(props.i)}
-      onHoverIn={() => props.setHover(props.i)}
-      onHoverOut={() => props.clearHover(props.i)}
+      onMouseEnter={() => props.setHover(props.i)}
+      onMouseLeave={() => props.clearHover(props.i)}
       style={{
         position: "absolute",
         left: x * props.cell(),
@@ -333,13 +333,13 @@ export function Board(props: {
     >
       <Canvas
         draw={surface(n, stars)}
-        pointerEvents="none"
         style={{
           position: "absolute",
           left: 0,
           top: 0,
           width: props.size(),
           height: props.size(),
+          pointerEvents: "none",
         }}
       />
       <Each of={cells} key="index">

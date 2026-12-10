@@ -339,3 +339,52 @@ test("hell 档在限定预算内返回合法落子", () => {
   // 单次调用必须明显低于 QuickJS 约 2s 的执行上限
   expect(dt < 1900).toBe(true);
 });
+
+test("优化后五子棋中盘 hard / hell 默认预算响应迅速", () => {
+  const b = createBoard();
+  const seq: [number, number, Player][] = [
+    [7, 7, 1], [7, 8, 2], [8, 7, 1], [6, 8, 2], [9, 6, 1], [8, 8, 2],
+    [6, 7, 1], [9, 8, 2], [5, 7, 1], [10, 8, 2], [8, 6, 1], [8, 9, 2],
+    [7, 5, 1], [9, 7, 2], [6, 6, 1], [5, 8, 2], [7, 6, 1], [6, 9, 2],
+  ];
+  for (const [x, y, p] of seq) b[idx(x, y)] = p;
+
+  for (const [level, limitMs] of [
+    ["normal", 250],
+    ["hard", 380],
+    ["hell", 550],
+  ] as const) {
+    const t0 = Date.now();
+    const mv = findBestMove(b, 1, level)!;
+    const dt = Date.now() - t0;
+    expect(mv !== null).toBe(true);
+    expect(b[idx(mv.x, mv.y)]).toBe(0);
+    expect(dt < limitMs).toBe(true);
+  }
+});
+
+test("白方（玩家 2）进攻与防守都能识别活四要点", () => {
+  // 黑棋已有白棋阻挡一端的三连，白棋自身有活三可成活四
+  const b = parse([
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    "....XXX........",
+    EMPTY,
+    "....OOO........",
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+  ]);
+  const mv = findBestMove(b, 2, "hard")!;
+  expect(mv !== null).toBe(true);
+  // 白棋先手，应直接走出自己的活四（y=7, x=3 或 7）
+  expect(mv.y).toBe(7);
+  expect(mv.x === 3 || mv.x === 7).toBe(true);
+});

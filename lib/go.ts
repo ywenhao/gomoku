@@ -95,6 +95,20 @@ export interface GoGroup {
   player: number;
 }
 
+const GROUP_MARK = new Uint32Array(19 * 19);
+const LIB_MARK = new Uint32Array(19 * 19);
+let groupStamp = 0;
+
+function nextMark(arr: Uint32Array): number {
+  groupStamp = (groupStamp + 1) >>> 0;
+  if (groupStamp === 0) {
+    GROUP_MARK.fill(0);
+    LIB_MARK.fill(0);
+    groupStamp = 1;
+  }
+  return groupStamp;
+}
+
 /** 找到 i 所在棋块与气；空点返回 null。 */
 export function goGroup(
   board: readonly number[],
@@ -104,23 +118,25 @@ export function goGroup(
   const player = board[i];
   if (!player) return null;
   const nbr = goNeighbors(size);
-  const seen = new Uint8Array(size * size);
+  const sMark = nextMark(GROUP_MARK);
+  const lMark = sMark;
   const stones: number[] = [i];
   const libs: number[] = [];
-  const libSeen = new Uint8Array(size * size);
-  seen[i] = 1;
+  GROUP_MARK[i] = sMark;
 
   for (let head = 0; head < stones.length; head++) {
     const at = stones[head];
-    for (const n of nbr[at]) {
+    const adj = nbr[at];
+    for (let k = 0; k < adj.length; k++) {
+      const n = adj[k];
       const v = board[n];
       if (v === 0) {
-        if (!libSeen[n]) {
-          libSeen[n] = 1;
+        if (LIB_MARK[n] !== lMark) {
+          LIB_MARK[n] = lMark;
           libs.push(n);
         }
-      } else if (v === player && !seen[n]) {
-        seen[n] = 1;
+      } else if (v === player && GROUP_MARK[n] !== sMark) {
+        GROUP_MARK[n] = sMark;
         stones.push(n);
       }
     }
@@ -128,27 +144,60 @@ export function goGroup(
   return { stones, liberties: libs, player };
 }
 
-/** 棋盘上所有被提掉的棋子；调用方负责落子与轮次。 */
-function removeDead(
+const CAPTURE_STACK = new Int16Array(19 * 19);
+
+/**
+ * 落子在 i 后，只检查与 i 直接相邻的敌方棋块是否失气并提子。
+ * （新落子只可能减少相邻敌块的气，无需扫描整盘 361 个点。）
+ */
+function removeAdjacentDead(
   board: number[],
   size: number,
-  player: number,
-): { captured: number[]; board: number[] } {
+  placed: number,
+  opponent: number,
+): number[] {
   const nbr = goNeighbors(size);
+  const adjPlaced = nbr[placed];
   const dead: number[] = [];
-  const checked = new Uint8Array(size * size);
-  for (let i = 0; i < board.length; i++) {
-    if (board[i] !== player || checked[i]) continue;
-    const g = goGroup(board, size, i)!;
-    for (const s of g.stones) checked[s] = 1;
-    if (g.liberties.length === 0) {
-      for (const s of g.stones) {
+
+  for (let k = 0; k < adjPlaced.length; k++) {
+    const start = adjPlaced[k];
+    if (board[start] !== opponent) continue;
+
+    const mark = nextMark(GROUP_MARK);
+    let head = 0;
+    let tail = 0;
+    let hasLib = false;
+    CAPTURE_STACK[tail++] = start;
+    GROUP_MARK[start] = mark;
+
+    while (head < tail) {
+      const at = CAPTURE_STACK[head++];
+      const adj = nbr[at];
+      for (let m = 0; m < adj.length; m++) {
+        const n = adj[m];
+        const v = board[n];
+        if (v === 0) {
+          hasLib = true;
+          break;
+        }
+        if (v === opponent && GROUP_MARK[n] !== mark) {
+          GROUP_MARK[n] = mark;
+          CAPTURE_STACK[tail++] = n;
+        }
+      }
+      if (hasLib) break;
+    }
+
+    if (!hasLib) {
+      for (let t = 0; t < tail; t++) {
+        const s = CAPTURE_STACK[t];
         board[s] = 0;
         dead.push(s);
       }
     }
   }
-  return { captured: dead, board };
+  return dead;
 }
 
 /**
@@ -193,14 +242,12 @@ export function playGo(
     return { ok: false, reason: "ko", board: board.slice(), captured: [], ko };
   }
 
-  let next = board.slice();
+  const next = board.slice();
   next[i] = player;
 
-  // 先提对方无气的棋块
+  // 先提与落点相邻且无气的对方棋块
   const opponent = goOther(player);
-  const first = removeDead(next, size, opponent);
-  next = first.board;
-  const captured = first.captured;
+  const captured = removeAdjacentDead(next, size, i, opponent);
 
   // 再检查自己是否自杀（提子后仍无气）
   const own = goGroup(next, size, i);

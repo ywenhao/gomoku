@@ -23,7 +23,7 @@ async function toPvp(app: Awaited<ReturnType<typeof open>>) {
   await app.waitUntil(() => !app.shows("id:menu-close"));
 }
 
-test("首屏是游戏菜单，不直接显示棋盘", async () => {
+test("首屏是游戏大厅，不直接显示棋盘", async () => {
   const app = await launch();
   const texts = app.texts();
   expect(texts).toContain("五子棋");
@@ -31,8 +31,13 @@ test("首屏是游戏菜单，不直接显示棋盘", async () => {
   expect(has(texts, "普通")).toBe(true);
   expect(app.shows("id:home-screen")).toBe(true);
   expect(app.shows("id:home-new")).toBe(true);
+  expect(app.shows("id:home-aiai")).toBe(true);
   expect(app.shows("id:home-sound")).toBe(true);
-  expect(app.shows("id:home-exit")).toBe(true);
+  expect(app.shows("id:home-help")).toBe(true);
+  expect(app.shows("id:nav-play")).toBe(true);
+  expect(app.shows("id:nav-puzzles")).toBe(true);
+  expect(app.shows("id:nav-learn")).toBe(true);
+  expect(app.shows("id:nav-vault")).toBe(true);
   expect(app.shows("id:home-continue")).toBe(false);
   expect(app.shows("id:cell-7-7")).toBe(false);
   expect(app.shows("id:timer-text")).toBe(false);
@@ -196,24 +201,28 @@ test("对战 AI模式悔棋两步后轮到玩家", async () => {
   expect(app.shows("id:stone-7-7-b")).toBe(true);
 });
 
-test("菜单可以打开、显示统计并关闭", async () => {
+test("菜单可以打开、显示精简战绩与快捷操作并关闭", async () => {
   const app = await fresh();
   await app.press("id:open-menu");
   await app.waitFor("id:menu-close");
   const texts = app.texts();
-  expect(texts).toContain("菜单");
-  expect(texts).toContain("总分");
-  expect(texts).toContain("单局最高");
-  expect(texts).toContain("连胜");
-  expect(has(texts, "还没有对局记录")).toBe(true);
-  expect(app.shows("id:clear-history")).toBe(true);
+  expect(texts).toContain("对局菜单");
+  expect(has(texts, "总分 0")).toBe(true);
+  expect(has(texts, "最高 0")).toBe(true);
+  expect(has(texts, "0 胜 0 负 0 和")).toBe(true);
+  expect(has(texts, "每手 30 秒")).toBe(true);
+  expect(app.shows("id:menu-resume")).toBe(true);
+  expect(app.shows("id:menu-restart")).toBe(true);
+  expect(app.shows("id:menu-help")).toBe(true);
+  expect(app.shows("id:menu-home")).toBe(true);
+  expect(app.shows("id:menu-exit")).toBe(true);
 
   await app.press("id:menu-close");
   await app.waitUntil(() => !app.shows("id:menu-close"));
   expect(app.texts()).toContain("轮到你落子");
 });
 
-test("对局结束会写入战绩，清空后归零", async () => {
+test("对局结束会写入战绩，在棋斋中可查看并清空归零", async () => {
   const app = await fresh();
   await toPvp(app);
   for (const c of [
@@ -239,10 +248,14 @@ test("对局结束会写入战绩，清空后归零", async () => {
   expect(saved.history[0].mode).toBe("pvp");
   expect(saved.win).toBe(1);
   // 已经分出胜负的对局不再出现在「继续游戏」里
-  expect(app.storage()["gomoku.game.v1"]).toBe(null);
+  expect(app.storage()["gomoku.game.v1"]).toBe(undefined);
 
-  await app.press("id:open-menu");
-  await app.waitFor("id:menu-close");
+  // 通过统一顶部栏返回大厅 → 棋斋 → 战绩与设置
+  await app.press("id:game-back");
+  await app.waitFor("id:nav-vault");
+  await app.press("id:nav-vault");
+  await app.press("id:vault-tab-stats");
+  await app.waitFor("id:clear-history");
   expect(has(app.texts(), "历史战绩（1 局）")).toBe(true);
   await app.press("id:clear-history");
   await app.press("id:clear-history");
@@ -259,19 +272,19 @@ test("限时落子：超时自动落子并提示扣分", async () => {
   const app = await fresh({ clock: {} });
   expect(app.shows("id:timer-text")).toBe(true);
   // 手动时钟推到 30 秒之后
-  await app.clock.fastForward(30000);
+  await app.clock!.fastForward(30000);
   expect(has(app.texts(), "超时")).toBe(true);
   // 自动落子后轮到 AI，AI 会应一手
-  await app.clock.runFor(300);
+  await app.clock!.runFor(300);
   expect(has(app.texts(), "2 手")).toBe(true);
 });
 
 test("菜单打开时倒计时暂停", async () => {
   const app = await fresh({ clock: {} });
   await app.press("id:open-menu");
-  await app.clock.fastForward(90000);
+  await app.clock!.fastForward(90000);
   await app.press("id:menu-close");
-  await app.clock.runFor(600);
+  await app.clock!.runFor(600);
   expect(has(app.texts(), "0 手")).toBe(true);
   expect(has(app.texts(), "超时")).toBe(false);
 });
@@ -280,9 +293,9 @@ test("双人模式菜单打开时倒计时也暂停", async () => {
   const app = await fresh({ clock: {} });
   await toPvp(app);
   await app.press("id:open-menu");
-  await app.clock.fastForward(90000);
+  await app.clock!.fastForward(90000);
   await app.press("id:menu-close");
-  await app.clock.runFor(600);
+  await app.clock!.runFor(600);
   expect(has(app.texts(), "0 手")).toBe(true);
   expect(has(app.texts(), "超时")).toBe(false);
   expect(app.shows("id:timer-urgent")).toBe(false);
@@ -315,15 +328,15 @@ for (const platform of ["web", "android"] as const) {
 
 test("最后 5 秒进入红色闪烁警告", async () => {
   const app = await fresh({ clock: {} });
-  await app.clock.fastForward(24000);
+  await app.clock!.fastForward(24000);
   expect(app.shows("id:timer-track")).toBe(true);
   expect(app.shows("id:timer-urgent")).toBe(false);
 
-  await app.clock.fastForward(1000);
+  await app.clock!.fastForward(1000);
   expect(app.texts()).toContain("0:05");
   expect(app.shows("id:timer-urgent")).toBe(true);
 
-  await app.clock.fastForward(1000);
+  await app.clock!.fastForward(1000);
   expect(app.texts()).toContain("0:04");
   expect(app.shows("id:timer-urgent")).toBe(true);
 });
@@ -402,8 +415,10 @@ test("对局菜单能打开帮助，帮助和菜单都会暂停倒计时", async
   expect(has(app.texts(), "常见错误")).toBe(true);
 
   // 帮助打开期间不能落子，倒计时也不走
-  await app.press("id:cell-7-7");
-  await app.clock.fastForward(90000);
+  await expect(app.press("id:cell-7-7")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_COVERED",
+  });
+  await app.clock!.fastForward(90000);
   expect(has(app.texts(), "0 手")).toBe(true);
   expect(has(app.texts(), "已替你落子")).toBe(false);
 
@@ -412,7 +427,7 @@ test("对局菜单能打开帮助，帮助和菜单都会暂停倒计时", async
   // 关掉帮助后回到对局菜单，再关菜单才开始计时
   expect(app.shows("id:menu-close")).toBe(true);
   await app.press("id:menu-close");
-  await app.clock.runFor(600);
+  await app.clock!.runFor(600);
   expect(has(app.texts(), "0 手")).toBe(true);
   expect(has(app.texts(), "已替你落子")).toBe(false);
 });
@@ -458,9 +473,12 @@ test("声音开关会保存，并在下次启动时恢复", async () => {
 
 test("退出游戏要连点两次确认", async () => {
   const app = await launch({ clock: {} });
+  await app.press("id:nav-vault");
+  await app.press("id:vault-tab-stats");
+  await app.waitFor("id:home-exit");
   await app.press("id:home-exit");
   expect(has(app.texts(), "再点一次，确认退出")).toBe(true);
-  await app.clock.fastForward(4100);
+  await app.clock!.fastForward(4100);
   expect(has(app.texts(), "再点一次，确认退出")).toBe(false);
   expect(app.shows("id:home-exit")).toBe(true);
 });

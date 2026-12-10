@@ -341,18 +341,214 @@ function pseudo(s: RoyalState, from: number, attacks = false): RoyalMove[] {
   }
   return out;
 }
-export function attacked(s: RoyalState, square: number, by: Player): boolean {
-  for (let i = 0; i < s.board.length; i++)
-    if (
-      owner(s.board[i]) === by &&
-      pseudo(s, i, true).some((m) => m.to === square)
-    )
-      return true;
+const CHESS_KNIGHT_DIRS = [
+  [1, 2],
+  [2, 1],
+  [-1, 2],
+  [-2, 1],
+  [1, -2],
+  [2, -1],
+  [-1, -2],
+  [-2, -1],
+] as const;
+
+const ORTHO_DIRS = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+] as const;
+
+const DIAG_DIRS = [
+  [1, 1],
+  [1, -1],
+  [-1, 1],
+  [-1, -1],
+] as const;
+
+const XQ_ELEPHANT_DIRS = [
+  [2, 2],
+  [2, -2],
+  [-2, 2],
+  [-2, -2],
+] as const;
+
+/**
+ * 零分配受攻击检测：从目标格向外发射射线与跳步，比遍历敌方全部棋子生成走法快 30~50 倍。
+ */
+function attackedBoard(
+  kind: RoyalKind,
+  b: readonly number[] | Int8Array,
+  square: number,
+  by: Player,
+): boolean {
+  const sgn = by === 1 ? 1 : -1;
+  if (kind === "chess") {
+    const x = square & 7;
+    const y = square >> 3;
+    // 兵攻击
+    const py = y + (by === 1 ? 1 : -1);
+    if (py >= 0 && py < 8) {
+      if (x > 0 && b[py * 8 + x - 1] === sgn) return true;
+      if (x < 7 && b[py * 8 + x + 1] === sgn) return true;
+    }
+    // 马攻击
+    const knight = 2 * sgn;
+    for (let k = 0; k < 8; k++) {
+      const nx = x + CHESS_KNIGHT_DIRS[k][0];
+      const ny = y + CHESS_KNIGHT_DIRS[k][1];
+      if (nx >= 0 && nx < 8 && ny >= 0 && ny < 8 && b[ny * 8 + nx] === knight)
+        return true;
+    }
+    // 王攻击
+    const king = 6 * sgn;
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      if (nx < 0 || nx >= 8) continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        if (!dx && !dy) continue;
+        const ny = y + dy;
+        if (ny >= 0 && ny < 8 && b[ny * 8 + nx] === king) return true;
+      }
+    }
+    // 车 / 后（正交射线）
+    const rook = 4 * sgn;
+    const queen = 5 * sgn;
+    for (let d = 0; d < 4; d++) {
+      const dx = ORTHO_DIRS[d][0];
+      const dy = ORTHO_DIRS[d][1];
+      for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 8 && ny >= 0 && ny < 8; nx += dx, ny += dy) {
+        const v = b[ny * 8 + nx];
+        if (v !== 0) {
+          if (v === rook || v === queen) return true;
+          break;
+        }
+      }
+    }
+    // 象 / 后（斜线射线）
+    const bishop = 3 * sgn;
+    for (let d = 0; d < 4; d++) {
+      const dx = DIAG_DIRS[d][0];
+      const dy = DIAG_DIRS[d][1];
+      for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 8 && ny >= 0 && ny < 8; nx += dx, ny += dy) {
+        const v = b[ny * 8 + nx];
+        if (v !== 0) {
+          if (v === bishop || v === queen) return true;
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
+  // 中国象棋 (9×10)
+  const x = square % 9;
+  const y = (square - x) / 9;
+
+  // 兵 / 卒
+  const sy = y + (by === 1 ? 1 : -1);
+  if (sy >= 0 && sy < 10 && b[sy * 9 + x] === sgn) return true;
+  if (by === 1 ? y <= 4 : y >= 5) {
+    if (x > 0 && b[y * 9 + x - 1] === sgn) return true;
+    if (x < 8 && b[y * 9 + x + 1] === sgn) return true;
+  }
+
+  // 马（检查马腿：位于目标格对角相邻格）
+  const horse = 2 * sgn;
+  for (let k = 0; k < 8; k++) {
+    const ox = CHESS_KNIGHT_DIRS[k][0];
+    const oy = CHESS_KNIGHT_DIRS[k][1];
+    const hx = x + ox;
+    const hy = y + oy;
+    if (hx < 0 || hx >= 9 || hy < 0 || hy >= 10) continue;
+    if (b[hy * 9 + hx] !== horse) continue;
+    const lx = x + (ox > 0 ? 1 : -1);
+    const ly = y + (oy > 0 ? 1 : -1);
+    if (b[ly * 9 + lx] === 0) return true;
+  }
+
+  // 车 / 炮（正交射线）
+  const chariot = 4 * sgn;
+  const cannon = 5 * sgn;
+  for (let d = 0; d < 4; d++) {
+    const dx = ORTHO_DIRS[d][0];
+    const dy = ORTHO_DIRS[d][1];
+    let screen = false;
+    for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 9 && ny >= 0 && ny < 10; nx += dx, ny += dy) {
+      const v = b[ny * 9 + nx];
+      if (v === 0) continue;
+      if (!screen) {
+        if (v === chariot) return true;
+        screen = true;
+      } else {
+        if (v === cannon) return true;
+        break;
+      }
+    }
+  }
+
+  // 将帅照面
+  const king = 6 * sgn;
+  if (b[square] === -king) {
+    const dy = by === 1 ? 1 : -1;
+    for (let ny = y + dy; ny >= 0 && ny < 10; ny += dy) {
+      const v = b[ny * 9 + x];
+      if (v !== 0) {
+        if (v === king) return true;
+        break;
+      }
+    }
+  }
+
+  // 九宫内的将 / 士
+  const inPalace = x >= 3 && x <= 5 && (by === 1 ? y >= 7 : y <= 2);
+  if (inPalace) {
+    const minY = by === 1 ? 7 : 0;
+    const maxY = by === 1 ? 9 : 2;
+    for (let d = 0; d < 4; d++) {
+      const nx = x + ORTHO_DIRS[d][0];
+      const ny = y + ORTHO_DIRS[d][1];
+      if (nx >= 3 && nx <= 5 && ny >= minY && ny <= maxY && b[ny * 9 + nx] === king)
+        return true;
+    }
+    const advisor = 7 * sgn;
+    for (let d = 0; d < 4; d++) {
+      const nx = x + DIAG_DIRS[d][0];
+      const ny = y + DIAG_DIRS[d][1];
+      if (nx >= 3 && nx <= 5 && ny >= minY && ny <= maxY && b[ny * 9 + nx] === advisor)
+        return true;
+    }
+  }
+
+  // 己方半场内的相 / 象
+  const inHalf = by === 1 ? y >= 5 : y <= 4;
+  if (inHalf) {
+    const elephant = 3 * sgn;
+    for (let d = 0; d < 4; d++) {
+      const dx = XQ_ELEPHANT_DIRS[d][0];
+      const dy = XQ_ELEPHANT_DIRS[d][1];
+      const nx = x + dx;
+      const ny = y + dy;
+      if (
+        nx >= 0 &&
+        nx < 9 &&
+        (by === 1 ? ny >= 5 && ny < 10 : ny >= 0 && ny <= 4) &&
+        b[ny * 9 + nx] === elephant &&
+        b[(y + dy / 2) * 9 + x + dx / 2] === 0
+      )
+        return true;
+    }
+  }
+
   return false;
+}
+
+export function attacked(s: RoyalState, square: number, by: Player): boolean {
+  return attackedBoard(s.kind, s.board, square, by);
 }
 export function inCheck(s: RoyalState, p = s.turn): boolean {
   const k = s.board.indexOf(6 * sign(p));
-  return k < 0 || attacked(s, k, other(p));
+  return k < 0 || attackedBoard(s.kind, s.board, k, other(p));
 }
 function execute(s: RoyalState, m: RoyalMove): RoyalState {
   const b = s.board.slice(),
@@ -398,22 +594,63 @@ function execute(s: RoyalState, m: RoyalMove): RoyalState {
     result: null,
   };
 }
+/** 零克隆校验某一步走后己方王是否被将军（原地试走并还原）。 */
+function leavesKingInCheck(
+  kind: RoyalKind,
+  b: number[],
+  turn: Player,
+  ep: number,
+  kingSq: number,
+  m: RoyalMove,
+): boolean {
+  const moved = b[m.from];
+  const captured = b[m.to];
+  const absMoved = Math.abs(moved);
+  const sgn = turn === 1 ? 1 : -1;
+  let epCapSq = -1;
+  let epCapVal = 0;
+
+  b[m.from] = 0;
+  b[m.to] = (m.promotion ?? absMoved) * sgn;
+
+  if (kind === "chess" && absMoved === 1 && m.to === ep && captured === 0) {
+    epCapSq = m.to + (turn === 1 ? 8 : -8);
+    epCapVal = b[epCapSq];
+    b[epCapSq] = 0;
+  }
+
+  const nextKing = absMoved === 6 ? m.to : kingSq;
+  const bad = nextKing < 0 || attackedBoard(kind, b, nextKing, other(turn));
+
+  b[m.from] = moved;
+  b[m.to] = captured;
+  if (epCapSq >= 0) b[epCapSq] = epCapVal;
+  return bad;
+}
+
 function rawLegal(s: RoyalState): RoyalMove[] {
   const out: RoyalMove[] = [];
-  for (let i = 0; i < s.board.length; i++)
-    if (owner(s.board[i]) === s.turn) {
+  const b = s.board.slice();
+  const kingSq = b.indexOf(6 * sign(s.turn));
+  for (let i = 0; i < b.length; i++)
+    if (owner(b[i]) === s.turn) {
       for (const m of pseudo(s, i)) {
-        if (Math.abs(s.board[m.to]) === 6) continue;
-        if (!inCheck(execute(s, m), s.turn)) out.push(m);
+        if (Math.abs(b[m.to]) === 6) continue;
+        if (!leavesKingInCheck(s.kind, b, s.turn, s.ep, kingSq, m)) out.push(m);
       }
     }
   return out;
 }
 function hasLegalMove(s: RoyalState): boolean {
-  for (let i = 0; i < s.board.length; i++)
-    if (owner(s.board[i]) === s.turn)
+  const b = s.board.slice();
+  const kingSq = b.indexOf(6 * sign(s.turn));
+  for (let i = 0; i < b.length; i++)
+    if (owner(b[i]) === s.turn)
       for (const m of pseudo(s, i)) {
-        if (Math.abs(s.board[m.to]) !== 6 && !inCheck(execute(s, m), s.turn))
+        if (
+          Math.abs(b[m.to]) !== 6 &&
+          !leavesKingInCheck(s.kind, b, s.turn, s.ep, kingSq, m)
+        )
           return true;
       }
   return false;
@@ -526,42 +763,574 @@ export function parseUci(s: RoyalState, uci: string): RoyalMove | null {
     ? null
     : { from, to, ...(promotion ? { promotion } : {}) };
 }
+/* ------------------------------------------------------------------ */
+/* 高性能 Alpha-Beta + 位置价值表（PST）国际象棋 / 中国象棋 AI          */
+/* ------------------------------------------------------------------ */
+
+const CHESS_VALUES = [0, 100, 320, 330, 500, 900, 20000] as const;
+const XQ_VALUES = [0, 100, 420, 210, 920, 460, 20000, 210] as const;
+
+/** 国际象棋简明位置加分（按白方视角 0=第8行 .. 63=第1行，黑方镜像取 63-i）。 */
+const CHESS_PST_PAWN = [
+  0, 0, 0, 0, 0, 0, 0, 0,
+  45, 45, 45, 50, 50, 45, 45, 45,
+  12, 12, 20, 28, 28, 20, 12, 12,
+  5, 5, 10, 24, 24, 10, 5, 5,
+  0, 0, 4, 20, 20, 4, 0, 0,
+  4, -4, -6, 2, 2, -6, -4, 4,
+  5, 10, 10, -18, -18, 10, 10, 5,
+  0, 0, 0, 0, 0, 0, 0, 0,
+];
+const CHESS_PST_KNIGHT = [
+  -40, -30, -20, -20, -20, -20, -30, -40,
+  -30, -10, 0, 4, 4, 0, -10, -30,
+  -20, 4, 12, 16, 16, 12, 4, -20,
+  -20, 6, 16, 22, 22, 16, 6, -20,
+  -20, 4, 16, 22, 22, 16, 4, -20,
+  -20, 6, 12, 16, 16, 12, 6, -20,
+  -30, -10, 0, 5, 5, 0, -10, -30,
+  -40, -30, -20, -20, -20, -20, -30, -40,
+];
+const CHESS_PST_BISHOP = [
+  -20, -10, -10, -10, -10, -10, -10, -20,
+  -10, 4, 0, 0, 0, 0, 4, -10,
+  -10, 6, 8, 10, 10, 8, 6, -10,
+  -10, 4, 10, 14, 14, 10, 4, -10,
+  -10, 4, 10, 14, 14, 10, 4, -10,
+  -10, 8, 8, 10, 10, 8, 8, -10,
+  -10, 8, 0, 0, 0, 0, 8, -10,
+  -20, -10, -10, -10, -10, -10, -10, -20,
+];
+const CHESS_PST_CENTER = [
+  0, 0, 0, 4, 4, 0, 0, 0,
+  4, 8, 8, 10, 10, 8, 8, 4,
+  0, 4, 6, 8, 8, 6, 4, 0,
+  0, 4, 8, 10, 10, 8, 4, 0,
+  0, 4, 8, 10, 10, 8, 4, 0,
+  0, 4, 6, 8, 8, 6, 4, 0,
+  0, 2, 4, 6, 6, 4, 2, 0,
+  0, 0, 4, 8, 8, 4, 0, 0,
+];
+
+function royalPieceBonus(kind: RoyalKind, t: number, i: number, isP1: boolean): number {
+  if (kind === "chess") {
+    const sq = isP1 ? i : 63 - i;
+    if (t === 1) return CHESS_PST_PAWN[sq];
+    if (t === 2) return CHESS_PST_KNIGHT[sq];
+    if (t === 3) return CHESS_PST_BISHOP[sq];
+    if (t === 4 || t === 5) return CHESS_PST_CENTER[sq];
+    return 0;
+  }
+  // 中国象棋：按红方(p1)视角 y=0 敌底 .. y=9 己底；黑方镜像 y=9-y
+  const x = i % 9;
+  const rawY = (i - x) / 9;
+  const y = isP1 ? rawY : 9 - rawY;
+  const centerDist = Math.abs(4 - x);
+  if (t === 1) {
+    // 过河兵大幅升值，逼近九宫更强
+    if (y <= 4) return 65 + (4 - y) * 14 - centerDist * 6;
+    return (6 - y) * 6;
+  }
+  if (t === 2) {
+    // 马怕卧边，喜中路与河口
+    return (4 - centerDist) * 7 + (y >= 2 && y <= 6 ? 16 : 0);
+  }
+  if (t === 4) {
+    // 车喜巡河、占肋道与沉底
+    return (x === 3 || x === 5 ? 14 : 0) + (y <= 4 ? 14 : 0);
+  }
+  if (t === 5) {
+    // 炮喜中路与宫顶线
+    return (x === 4 ? 18 : 6 - centerDist * 2) + (y === 2 || y === 7 ? 10 : 0);
+  }
+  if (t === 7 || t === 3) {
+    // 士象守中
+    return x === 4 ? 12 : 0;
+  }
+  return 0;
+}
+
+interface SearchBoard {
+  kind: RoyalKind;
+  b: Int8Array;
+  king1: number;
+  king2: number;
+  castle: number; // bitmask: 1=K, 2=Q, 4=k, 8=q
+  ep: number;
+}
+
+function castleToMask(castle: string): number {
+  let m = 0;
+  if (castle.includes("K")) m |= 1;
+  if (castle.includes("Q")) m |= 2;
+  if (castle.includes("k")) m |= 4;
+  if (castle.includes("q")) m |= 8;
+  return m;
+}
+
+/** 轻量伪合法走法生成（直接操作 Int8Array，无字符串操作）。 */
+function genPseudoFast(
+  sb: SearchBoard,
+  turn: Player,
+  capturesOnly: boolean,
+): RoyalMove[] {
+  const b = sb.b;
+  const kind = sb.kind;
+  const sgn = turn === 1 ? 1 : -1;
+  const w = kind === "chess" ? 8 : 9;
+  const h = kind === "chess" ? 8 : 10;
+  const out: RoyalMove[] = [];
+
+  const pushMove = (from: number, to: number, t: number, ny: number) => {
+    const dst = b[to];
+    if (dst !== 0 && (dst > 0 ? 1 : 2) === turn) return;
+    if (Math.abs(dst) === 6) return;
+    if (capturesOnly && dst === 0 && !(kind === "chess" && t === 1 && to === sb.ep))
+      return;
+    if (kind === "chess" && t === 1 && (ny === 0 || ny === 7)) {
+      out.push({ from, to, promotion: 5 });
+      if (!capturesOnly) out.push({ from, to, promotion: 2 });
+    } else {
+      out.push({ from, to });
+    }
+  };
+
+  for (let from = 0; from < b.length; from++) {
+    const v = b[from];
+    if (v === 0 || (v > 0 ? 1 : 2) !== turn) continue;
+    const t = Math.abs(v);
+    const x = from % w;
+    const y = (from - x) / w;
+
+    if (kind === "chess") {
+      if (t === 1) {
+        const dy = turn === 1 ? -1 : 1;
+        const ny = y + dy;
+        if (ny >= 0 && ny < 8) {
+          if (!capturesOnly && b[ny * 8 + x] === 0) {
+            pushMove(from, ny * 8 + x, 1, ny);
+            if (y === (turn === 1 ? 6 : 1) && b[(y + 2 * dy) * 8 + x] === 0) {
+              out.push({ from, to: (y + 2 * dy) * 8 + x });
+            }
+          }
+          if (x > 0) {
+            const to = ny * 8 + x - 1;
+            if ((b[to] !== 0 && b[to] * sgn < 0) || to === sb.ep)
+              pushMove(from, to, 1, ny);
+          }
+          if (x < 7) {
+            const to = ny * 8 + x + 1;
+            if ((b[to] !== 0 && b[to] * sgn < 0) || to === sb.ep)
+              pushMove(from, to, 1, ny);
+          }
+        }
+      } else if (t === 2) {
+        for (let k = 0; k < 8; k++) {
+          const nx = x + CHESS_KNIGHT_DIRS[k][0];
+          const ny = y + CHESS_KNIGHT_DIRS[k][1];
+          if (nx >= 0 && nx < 8 && ny >= 0 && ny < 8)
+            pushMove(from, ny * 8 + nx, 2, ny);
+        }
+      } else if (t === 6) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= 8) continue;
+          for (let dy = -1; dy <= 1; dy++) {
+            if (!dx && !dy) continue;
+            const ny = y + dy;
+            if (ny >= 0 && ny < 8) pushMove(from, ny * 8 + nx, 6, ny);
+          }
+        }
+        if (!capturesOnly && x === 4 && y === (turn === 1 ? 7 : 0)) {
+          const opp = other(turn);
+          if (!attackedBoard("chess", b, from, opp)) {
+            const kMask = turn === 1 ? 1 : 4;
+            const qMask = turn === 1 ? 2 : 8;
+            if (
+              (sb.castle & kMask) !== 0 &&
+              b[y * 8 + 7] === 4 * sgn &&
+              b[y * 8 + 5] === 0 &&
+              b[y * 8 + 6] === 0 &&
+              !attackedBoard("chess", b, y * 8 + 5, opp) &&
+              !attackedBoard("chess", b, y * 8 + 6, opp)
+            ) {
+              out.push({ from, to: y * 8 + 6 });
+            }
+            if (
+              (sb.castle & qMask) !== 0 &&
+              b[y * 8] === 4 * sgn &&
+              b[y * 8 + 1] === 0 &&
+              b[y * 8 + 2] === 0 &&
+              b[y * 8 + 3] === 0 &&
+              !attackedBoard("chess", b, y * 8 + 3, opp) &&
+              !attackedBoard("chess", b, y * 8 + 2, opp)
+            ) {
+              out.push({ from, to: y * 8 + 2 });
+            }
+          }
+        }
+      } else {
+        if (t === 3 || t === 5) {
+          for (let d = 0; d < 4; d++) {
+            const dx = DIAG_DIRS[d][0];
+            const dy = DIAG_DIRS[d][1];
+            for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 8 && ny >= 0 && ny < 8; nx += dx, ny += dy) {
+              const to = ny * 8 + nx;
+              pushMove(from, to, t, ny);
+              if (b[to] !== 0) break;
+            }
+          }
+        }
+        if (t === 4 || t === 5) {
+          for (let d = 0; d < 4; d++) {
+            const dx = ORTHO_DIRS[d][0];
+            const dy = ORTHO_DIRS[d][1];
+            for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 8 && ny >= 0 && ny < 8; nx += dx, ny += dy) {
+              const to = ny * 8 + nx;
+              pushMove(from, to, t, ny);
+              if (b[to] !== 0) break;
+            }
+          }
+        }
+      }
+    } else {
+      // 中国象棋
+      const minPalY = turn === 1 ? 7 : 0;
+      const maxPalY = turn === 1 ? 9 : 2;
+      if (t === 1) {
+        const ny = y + (turn === 1 ? -1 : 1);
+        if (ny >= 0 && ny < 10) pushMove(from, ny * 9 + x, 1, ny);
+        if (turn === 1 ? y <= 4 : y >= 5) {
+          if (x > 0) pushMove(from, y * 9 + x - 1, 1, y);
+          if (x < 8) pushMove(from, y * 9 + x + 1, 1, y);
+        }
+      } else if (t === 2) {
+        for (let k = 0; k < 8; k++) {
+          const dx = CHESS_KNIGHT_DIRS[k][0];
+          const dy = CHESS_KNIGHT_DIRS[k][1];
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || nx >= 9 || ny < 0 || ny >= 10) continue;
+          const lx = x + (dx === 2 ? 1 : dx === -2 ? -1 : 0);
+          const ly = y + (dy === 2 ? 1 : dy === -2 ? -1 : 0);
+          if (b[ly * 9 + lx] === 0) pushMove(from, ny * 9 + nx, 2, ny);
+        }
+      } else if (t === 3) {
+        for (let d = 0; d < 4; d++) {
+          const dx = XQ_ELEPHANT_DIRS[d][0];
+          const dy = XQ_ELEPHANT_DIRS[d][1];
+          const nx = x + dx;
+          const ny = y + dy;
+          if (
+            nx >= 0 &&
+            nx < 9 &&
+            (turn === 1 ? ny >= 5 && ny < 10 : ny >= 0 && ny <= 4) &&
+            b[(y + dy / 2) * 9 + x + dx / 2] === 0
+          ) {
+            pushMove(from, ny * 9 + nx, 3, ny);
+          }
+        }
+      } else if (t === 7) {
+        for (let d = 0; d < 4; d++) {
+          const nx = x + DIAG_DIRS[d][0];
+          const ny = y + DIAG_DIRS[d][1];
+          if (nx >= 3 && nx <= 5 && ny >= minPalY && ny <= maxPalY)
+            pushMove(from, ny * 9 + nx, 7, ny);
+        }
+      } else if (t === 6) {
+        for (let d = 0; d < 4; d++) {
+          const nx = x + ORTHO_DIRS[d][0];
+          const ny = y + ORTHO_DIRS[d][1];
+          if (nx >= 3 && nx <= 5 && ny >= minPalY && ny <= maxPalY)
+            pushMove(from, ny * 9 + nx, 6, ny);
+        }
+      } else if (t === 4) {
+        for (let d = 0; d < 4; d++) {
+          const dx = ORTHO_DIRS[d][0];
+          const dy = ORTHO_DIRS[d][1];
+          for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 9 && ny >= 0 && ny < 10; nx += dx, ny += dy) {
+            const to = ny * 9 + nx;
+            pushMove(from, to, 4, ny);
+            if (b[to] !== 0) break;
+          }
+        }
+      } else if (t === 5) {
+        for (let d = 0; d < 4; d++) {
+          const dx = ORTHO_DIRS[d][0];
+          const dy = ORTHO_DIRS[d][1];
+          let screen = false;
+          for (let nx = x + dx, ny = y + dy; nx >= 0 && nx < 9 && ny >= 0 && ny < 10; nx += dx, ny += dy) {
+            const to = ny * 9 + nx;
+            if (!screen) {
+              if (b[to] !== 0) screen = true;
+              else if (!capturesOnly) out.push({ from, to });
+            } else if (b[to] !== 0) {
+              pushMove(from, to, 5, ny);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+interface UndoInfo {
+  moved: number;
+  captured: number;
+  epCapSq: number;
+  epCapVal: number;
+  rookFrom: number;
+  rookTo: number;
+  rookVal: number;
+  prevCastle: number;
+  prevEp: number;
+  prevKing1: number;
+  prevKing2: number;
+}
+
+function makeMoveFast(sb: SearchBoard, turn: Player, m: RoyalMove): UndoInfo {
+  const b = sb.b;
+  const moved = b[m.from];
+  const captured = b[m.to];
+  const absMoved = Math.abs(moved);
+  const sgn = turn === 1 ? 1 : -1;
+  const info: UndoInfo = {
+    moved,
+    captured,
+    epCapSq: -1,
+    epCapVal: 0,
+    rookFrom: -1,
+    rookTo: -1,
+    rookVal: 0,
+    prevCastle: sb.castle,
+    prevEp: sb.ep,
+    prevKing1: sb.king1,
+    prevKing2: sb.king2,
+  };
+
+  b[m.from] = 0;
+  b[m.to] = (m.promotion ?? absMoved) * sgn;
+  if (absMoved === 6) {
+    if (turn === 1) sb.king1 = m.to;
+    else sb.king2 = m.to;
+  }
+
+  sb.ep = -1;
+  if (sb.kind === "chess") {
+    if (absMoved === 1 && m.to === info.prevEp && captured === 0) {
+      const sq = m.to + (turn === 1 ? 8 : -8);
+      info.epCapSq = sq;
+      info.epCapVal = b[sq];
+      b[sq] = 0;
+    }
+    if (absMoved === 1 && Math.abs(m.to - m.from) === 16) {
+      sb.ep = (m.to + m.from) >> 1;
+    }
+    if (absMoved === 6) {
+      sb.castle &= turn === 1 ? ~3 : ~12;
+      if (Math.abs(m.to - m.from) === 2) {
+        const rf = m.to > m.from ? m.from + 3 : m.from - 4;
+        const rt = m.to > m.from ? m.from + 1 : m.from - 1;
+        info.rookFrom = rf;
+        info.rookTo = rt;
+        info.rookVal = b[rf];
+        b[rt] = b[rf];
+        b[rf] = 0;
+      }
+    }
+    if (m.from === 0 || m.to === 0) sb.castle &= ~8;
+    if (m.from === 7 || m.to === 7) sb.castle &= ~4;
+    if (m.from === 56 || m.to === 56) sb.castle &= ~2;
+    if (m.from === 63 || m.to === 63) sb.castle &= ~1;
+  }
+  return info;
+}
+
+function unmakeMoveFast(sb: SearchBoard, m: RoyalMove, info: UndoInfo): void {
+  const b = sb.b;
+  b[m.from] = info.moved;
+  b[m.to] = info.captured;
+  if (info.epCapSq >= 0) b[info.epCapSq] = info.epCapVal;
+  if (info.rookFrom >= 0) {
+    b[info.rookFrom] = info.rookVal;
+    b[info.rookTo] = 0;
+  }
+  sb.castle = info.prevCastle;
+  sb.ep = info.prevEp;
+  sb.king1 = info.prevKing1;
+  sb.king2 = info.prevKing2;
+}
+
+function evaluateFast(sb: SearchBoard, turn: Player): number {
+  const b = sb.b;
+  const vals = sb.kind === "chess" ? CHESS_VALUES : XQ_VALUES;
+  let score = 0;
+  for (let i = 0; i < b.length; i++) {
+    const v = b[i];
+    if (v === 0) continue;
+    const isP1 = v > 0;
+    const t = isP1 ? v : -v;
+    const val = vals[t] + royalPieceBonus(sb.kind, t, i, isP1);
+    score += isP1 ? val : -val;
+  }
+  return turn === 1 ? score : -score;
+}
+
+function orderMovesFast(sb: SearchBoard, moves: RoyalMove[]): void {
+  const b = sb.b;
+  const vals = sb.kind === "chess" ? CHESS_VALUES : XQ_VALUES;
+  moves.sort((a, c) => {
+    const va = b[a.to] !== 0 ? vals[Math.abs(b[a.to])] * 10 - vals[Math.abs(b[a.from])] : 0;
+    const vc = b[c.to] !== 0 ? vals[Math.abs(b[c.to])] * 10 - vals[Math.abs(b[c.from])] : 0;
+    const pa = a.promotion ? 8000 : 0;
+    const pc = c.promotion ? 8000 : 0;
+    return vc + pc - (va + pa);
+  });
+}
+
 export function royalAi(s: RoyalState, level: Difficulty): RoyalMove | null {
   const moves = royalLegalMoves(s);
   if (!moves.length) return null;
   if (level === "easy") return moves[Math.floor(Math.random() * moves.length)];
-  const values =
-    s.kind === "chess"
-      ? [0, 100, 320, 330, 500, 900, 20000]
-      : [0, 100, 400, 200, 900, 450, 20000, 200];
-  const evaluate = (b: RoyalState, p: Player) =>
-    b.board.reduce(
-      (sum, v) => sum + (owner(v) === p ? 1 : -1) * values[Math.abs(v)],
-      0,
-    );
-  const started = Date.now(),
-    budget = level === "hell" ? 600 : level === "hard" ? 300 : 100;
-  let best = moves[0],
-    high = -Infinity;
-  for (const m of moves.sort(
-    (a, b) => Math.abs(s.board[b.to]) - Math.abs(s.board[a.to]),
-  )) {
-    const n = execute(s, m);
-    let score = evaluate(n, s.turn) + (inCheck(n) ? 35 : 0);
-    if (!hasLegalMove(n)) score = inCheck(n) || s.kind === "xiangqi" ? 1e7 : 0;
-    else if (level !== "normal" && Date.now() - started < budget) {
-      let worst = Infinity;
-      for (const reply of rawLegal(n)) {
-        worst = Math.min(worst, evaluate(execute(n, reply), s.turn));
-        if (Date.now() - started > budget) break;
+  if (moves.length === 1) return moves[0];
+
+  const sb: SearchBoard = {
+    kind: s.kind,
+    b: Int8Array.from(s.board),
+    king1: s.board.indexOf(6),
+    king2: s.board.indexOf(-6),
+    castle: castleToMask(s.castle),
+    ep: s.ep,
+  };
+
+  const maxDepth = level === "hell" ? 4 : level === "hard" ? 3 : 2;
+  const budget = level === "hell" ? 200 : level === "hard" ? 110 : 40;
+  const useQuiesce = level !== "normal";
+  const deadline = Date.now() + budget;
+  let nodes = 0;
+  let aborted = false;
+
+  const checkAbort = () => {
+    nodes++;
+    if ((nodes & 63) === 0 && Date.now() > deadline) aborted = true;
+    return aborted;
+  };
+
+  const quiesce = (
+    turn: Player,
+    alpha: number,
+    beta: number,
+    qDepth: number,
+  ): number => {
+    if (checkAbort()) return 0;
+    const stand = evaluateFast(sb, turn);
+    if (stand >= beta) return beta;
+    if (stand > alpha) alpha = stand;
+    if (qDepth <= 0) return alpha;
+
+    const caps = genPseudoFast(sb, turn, true);
+    if (caps.length === 0) return alpha;
+    orderMovesFast(sb, caps);
+
+    const opp = other(turn);
+    for (let i = 0; i < caps.length; i++) {
+      const m = caps[i];
+      const undo = makeMoveFast(sb, turn, m);
+      const myKing = turn === 1 ? sb.king1 : sb.king2;
+      if (attackedBoard(sb.kind, sb.b, myKing, opp)) {
+        unmakeMoveFast(sb, m, undo);
+        continue;
       }
-      score = worst;
+      const sc = -quiesce(opp, -beta, -alpha, qDepth - 1);
+      unmakeMoveFast(sb, m, undo);
+      if (aborted) return alpha;
+      if (sc >= beta) return beta;
+      if (sc > alpha) alpha = sc;
     }
-    if (score > high) {
-      high = score;
-      best = m;
+    return alpha;
+  };
+
+  const negamax = (
+    turn: Player,
+    depth: number,
+    alpha: number,
+    beta: number,
+  ): number => {
+    if (checkAbort()) return 0;
+    if (depth <= 0) {
+      return useQuiesce ? quiesce(turn, alpha, beta, 3) : evaluateFast(sb, turn);
     }
-    if (Date.now() - started > budget) break;
+
+    const pseudoMoves = genPseudoFast(sb, turn, false);
+    orderMovesFast(sb, pseudoMoves);
+    const opp = other(turn);
+    let legalCount = 0;
+    let best = -Infinity;
+
+    for (let i = 0; i < pseudoMoves.length; i++) {
+      const m = pseudoMoves[i];
+      const undo = makeMoveFast(sb, turn, m);
+      const myKing = turn === 1 ? sb.king1 : sb.king2;
+      if (attackedBoard(sb.kind, sb.b, myKing, opp)) {
+        unmakeMoveFast(sb, m, undo);
+        continue;
+      }
+      legalCount++;
+      const sc = -negamax(opp, depth - 1, -beta, -alpha);
+      unmakeMoveFast(sb, m, undo);
+      if (aborted) return best === -Infinity ? 0 : best;
+      if (sc > best) best = sc;
+      if (best > alpha) alpha = best;
+      if (alpha >= beta) break;
+    }
+
+    if (legalCount === 0) {
+      const myKing = turn === 1 ? sb.king1 : sb.king2;
+      const checked = attackedBoard(sb.kind, sb.b, myKing, opp);
+      return checked || sb.kind === "xiangqi" ? -(1_000_000 + depth * 100) : 0;
+    }
+    return best;
+  };
+
+  // 根着法排序，迭代加深 + PV 置顶，确保超时也能立即返回完整浅层最优着
+  orderMovesFast(sb, moves);
+  let bestMove = moves[0];
+  const opp = other(s.turn);
+
+  for (let depth = 1; depth <= maxDepth; depth++) {
+    let layerBest = moves[0];
+    let layerScore = -Infinity;
+    let alpha = -Infinity;
+
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      const undo = makeMoveFast(sb, s.turn, m);
+      let sc = -negamax(opp, depth - 1, -Infinity, -alpha);
+      // 将军微弱加分，鼓励主动进攻
+      const oppKing = opp === 1 ? sb.king1 : sb.king2;
+      if (attackedBoard(sb.kind, sb.b, oppKing, s.turn)) sc += 18;
+      unmakeMoveFast(sb, m, undo);
+
+      if (aborted) break;
+      if (sc > layerScore) {
+        layerScore = sc;
+        layerBest = m;
+      }
+      if (sc > alpha) alpha = sc;
+    }
+
+    if (aborted) break;
+    bestMove = layerBest;
+
+    const at = moves.indexOf(bestMove);
+    if (at > 0) {
+      moves.splice(at, 1);
+      moves.unshift(bestMove);
+    }
+    if (layerScore >= 900_000) break;
   }
-  return best;
+
+  return bestMove;
 }

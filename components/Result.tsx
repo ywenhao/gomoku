@@ -98,6 +98,7 @@ export function ResultPanel(props: {
         alignItems: "center",
         justifyContent: "center",
         padding: 16,
+        zIndex: 25,
       }}
     >
       <View

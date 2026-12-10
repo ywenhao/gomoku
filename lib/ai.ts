@@ -1,12 +1,12 @@
 /**
- * 五子棋 AI：棋型评估 + alpha-beta 搜索 + VCF（连续冲四）战术。
- * 全部为纯计算，无全局状态，不产生副作用，可安全地反复调用。
+ * 五子棋 AI：增量棋型评估 + Zobrist 置换表 + alpha-beta 搜索 + VCF（连续冲四）战术。
+ * 全部为纯计算，每次调用独立，不泄露跨调用状态。
  *
  * 强度分档：
  * - 简单：在候选中随机挑点，给新手留机会。
  * - 普通：2 层搜索，能看一步攻防。
- * - 困难：迭代加深 + VCF，能算连续冲四，不会再对人造的双威胁视而不见。
- * - 地狱：更大的搜索预算 + VCF 攻防过滤，先确认自己不会被连续冲四打死。
+ * - 困难：迭代加深 + 置换表 + VCF，能算连续冲四与双威胁。
+ * - 地狱：更深迭代加深 + VCF 攻防过滤，兼顾高强度与快速响应。
  */
 
 import { CELL_COUNT, SIZE, type Difficulty, type Player } from "./gomoku";
@@ -15,16 +15,18 @@ const N = SIZE;
 const FIVE = 10_000_000;
 /** 判定“这一手直接成五”的阈值 */
 const WIN_MOVE = 5_000_000;
+/** 至少含有一个“四”窗口的最低分数 */
+const FOUR_THRESHOLD = 110_000;
 
 const DX = [1, 0, 1, 1] as const;
 const DY = [0, 1, 1, -1] as const;
 
 /* ------------------------------------------------------------------ */
-/* 距离表：near1 为切比雪夫距离 1，near2 为距离 2                      */
+/* 预计算表：距离表、四方向射线、Zobrist 哈希                          */
 /* ------------------------------------------------------------------ */
 
-const NEIGH1: number[][] = [];
-const NEIGH2: number[][] = [];
+const NEIGH1: Int16Array[] = [];
+const NEIGH2: Int16Array[] = [];
 
 /** 每个点四个方向的 9 格射线（相对偏移 -4..4），出界记 -1。 */
 const RAYS = new Int16Array(4 * CELL_COUNT * 9);
@@ -44,8 +46,8 @@ for (let y = 0; y < N; y++) {
         if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) a.push(j);
       }
     }
-    NEIGH1.push(a);
-    NEIGH2.push(b);
+    NEIGH1.push(Int16Array.from(a));
+    NEIGH2.push(Int16Array.from(b));
 
     const i = y * N + x;
     for (let d = 0; d < 4; d++) {
@@ -60,22 +62,60 @@ for (let y = 0; y < N; y++) {
   }
 }
 
+/** 固定种子的 Zobrist 随机数，保证同局面哈希可复现。 */
+const ZOB_HI = new Uint32Array(3 * CELL_COUNT);
+const ZOB_LO = new Uint32Array(3 * CELL_COUNT);
+const ZOB_TURN_HI = 0x9e3779b9;
+const ZOB_TURN_LO = 0x85ebca6b;
+
+{
+  let s = 0x243f6a88;
+  const nextU32 = () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  for (let i = 0; i < 3 * CELL_COUNT; i++) {
+    ZOB_HI[i] = nextU32();
+    ZOB_LO[i] = nextU32();
+  }
+}
+
 /* ------------------------------------------------------------------ */
-/* 单点评分                                                            */
+/* 固定大小置换表（按调用代次隔离，无跨调用状态残留）                    */
 /* ------------------------------------------------------------------ */
 
-/**
- * 一条五格窗口里，己方有 k 颗子时的价值。
- * 用“所有包含落点的五格窗口”求和，能自然识别跳型（如 ●○●●）、
- * 活四（两个四窗口）与冲四（一个四窗口），比只数直线连子更不容易漏棋。
- */
+const TT_BITS = 14;
+const TT_SIZE = 1 << TT_BITS;
+const TT_MASK = TT_SIZE - 1;
+const TT_EXACT = 1;
+const TT_LOWER = 2;
+const TT_UPPER = 3;
+
+const ttGenArr = new Uint32Array(TT_SIZE);
+const ttKeyHi = new Uint32Array(TT_SIZE);
+const ttKeyLo = new Uint32Array(TT_SIZE);
+const ttDepth = new Int8Array(TT_SIZE);
+const ttFlag = new Uint8Array(TT_SIZE);
+const ttMove = new Int16Array(TT_SIZE);
+const ttScore = new Int32Array(TT_SIZE);
+let currentGen = 0;
+
+function resetTt(): number {
+  currentGen = (currentGen + 1) >>> 0;
+  if (currentGen === 0) {
+    ttGenArr.fill(0);
+    currentGen = 1;
+  }
+  return currentGen;
+}
+
+/* ------------------------------------------------------------------ */
+/* 单点单方向查表评分                                                   */
+/* ------------------------------------------------------------------ */
+
 const WINDOW_SCORE = [0, 6, 220, 6_000, 120_000, FIVE];
-
-/**
- * 单点计分的查表优化：把落点周围 9 格编码成四进制（0 空 / 1 己方 /
- * 2 对手 / 3 边界），预先算好每个方向的分数。搜索热点里只剩 36 次
- * 数组读取和 4 次查表，比逐窗口扫描快几倍。
- */
 const PATTERN_SCORE = new Int32Array(4 ** 9);
 
 {
@@ -86,7 +126,7 @@ const PATTERN_SCORE = new Int32Array(4 ** 9);
       cells[k] = l & 3;
       l >>= 2;
     }
-    cells[4] = 1; // 落点本身一定是己方子
+    cells[4] = 1;
 
     for (let right = 0; right < 4 ** 4; right++) {
       let r = right;
@@ -116,166 +156,179 @@ const PATTERN_SCORE = new Int32Array(4 ** 9);
   }
 }
 
-/** 落点周围格子的编码：0 空 / 1 己方 / 2 对手（3 留给边界）。 */
 const MAP_ONE = Uint8Array.from([0, 1, 2]);
 const MAP_TWO = Uint8Array.from([0, 2, 1]);
 
-/**
- * 一次算出双方在 (i) 落子的价值：my 为 p 下这里的收益，th 为对手
- * 下这里的收益。两个编码共用一次棋盘读取，比分别评分快约一倍。
- */
-function scorePair(
-  b: Uint8Array,
-  i: number,
-  myMap: Uint8Array,
-  thMap: Uint8Array,
-  out: number[],
-): void {
-  let my = 0;
-  let th = 0;
-
-  for (let d = 0; d < 4; d++) {
-    const base = (d * CELL_COUNT + i) * 9;
-    let cm = 0;
-    let ct = 0;
-
-    for (let k = 0; k < 4; k++) {
-      const j = RAYS[base + k];
-      if (j < 0) {
-        cm = (cm << 2) | 3;
-        ct = (ct << 2) | 3;
-      } else {
-        const v = b[j];
-        cm = (cm << 2) | myMap[v];
-        ct = (ct << 2) | thMap[v];
-      }
-    }
-    // 落点本身按己方子编码（调用方保证该点为空）
-    cm = (cm << 2) | 1;
-    ct = (ct << 2) | 1;
-    for (let k = 5; k < 9; k++) {
-      const j = RAYS[base + k];
-      if (j < 0) {
-        cm = (cm << 2) | 3;
-        ct = (ct << 2) | 3;
-      } else {
-        const v = b[j];
-        cm = (cm << 2) | myMap[v];
-        ct = (ct << 2) | thMap[v];
-      }
-    }
-
-    my += PATTERN_SCORE[cm];
-    th += PATTERN_SCORE[ct];
-  }
-
-  out[0] = my;
-  out[1] = th;
-}
-
 /* ------------------------------------------------------------------ */
-/* 候选点分析                                                          */
+/* 增量搜索棋盘状态                                                     */
 /* ------------------------------------------------------------------ */
 
-interface Candidate {
-  i: number;
-  x: number;
-  y: number;
-  /** 我方在此落子的价值 */
-  my: number;
-  /** 对手在此落子的价值（即我在此防守的价值） */
-  th: number;
-  score: number;
+interface SearchState {
+  b: Uint8Array;
+  n1: Uint8Array;
+  n2: Uint8Array;
+  /** 每个空点在各方向上对黑方(1)/白方(2)的评分 */
+  ds1: Int32Array;
+  ds2: Int32Array;
+  /** 每个空点四个方向总分 */
+  s1: Int32Array;
+  s2: Int32Array;
+  hashHi: number;
+  hashLo: number;
+  gen: number;
 }
 
-interface Analysis {
-  list: Candidate[];
-  myBest: number;
-  thBest: number;
-  /** 我方/对手威胁最高的三个点，用于叶子评估 */
-  myTop: number[];
-  thTop: number[];
-}
+/** 计算空点 i 在单个方向 d 上对双方(1/2)的棋型分并增量更新总分。 */
+function updateDirScore(st: SearchState, i: number, d: number): void {
+  const b = st.b;
+  const base = (d * CELL_COUNT + i) * 9;
+  let c1 = 0;
+  let c2 = 0;
 
-const DEFENSE = 0.94;
-
-/** 把 value 插进降序的前 3 名 */
-function pushTop(top: number[], value: number): void {
-  if (value <= top[2]) return;
-  if (value > top[0]) {
-    top[2] = top[1];
-    top[1] = top[0];
-    top[0] = value;
-  } else if (value > top[1]) {
-    top[2] = top[1];
-    top[1] = value;
-  } else {
-    top[2] = value;
+  for (let k = 0; k < 4; k++) {
+    const j = RAYS[base + k];
+    if (j < 0) {
+      c1 = (c1 << 2) | 3;
+      c2 = (c2 << 2) | 3;
+    } else {
+      const v = b[j];
+      c1 = (c1 << 2) | MAP_ONE[v];
+      c2 = (c2 << 2) | MAP_TWO[v];
+    }
   }
+  c1 = (c1 << 2) | 1;
+  c2 = (c2 << 2) | 1;
+  for (let k = 5; k < 9; k++) {
+    const j = RAYS[base + k];
+    if (j < 0) {
+      c1 = (c1 << 2) | 3;
+      c2 = (c2 << 2) | 3;
+    } else {
+      const v = b[j];
+      c1 = (c1 << 2) | MAP_ONE[v];
+      c2 = (c2 << 2) | MAP_TWO[v];
+    }
+  }
+
+  const slot = d * CELL_COUNT + i;
+  const v1 = PATTERN_SCORE[c1];
+  const v2 = PATTERN_SCORE[c2];
+  st.s1[i] += v1 - st.ds1[slot];
+  st.s2[i] += v2 - st.ds2[slot];
+  st.ds1[slot] = v1;
+  st.ds2[slot] = v2;
 }
 
-function analyze(
-  b: Uint8Array,
-  near: Uint8Array,
-  p: number,
-  limit: number,
-): Analysis {
-  const list: Candidate[] = [];
-  const myTop = [0, 0, 0];
-  const thTop = [0, 0, 0];
-  const pair = [0, 0];
-  const myMap = p === 1 ? MAP_ONE : MAP_TWO;
-  const thMap = p === 1 ? MAP_TWO : MAP_ONE;
+function initState(board: readonly number[]): SearchState {
+  const b = Uint8Array.from(board);
+  const n1 = new Uint8Array(CELL_COUNT);
+  const n2 = new Uint8Array(CELL_COUNT);
+  const ds1 = new Int32Array(4 * CELL_COUNT);
+  const ds2 = new Int32Array(4 * CELL_COUNT);
+  const s1 = new Int32Array(CELL_COUNT);
+  const s2 = new Int32Array(CELL_COUNT);
+  let hashHi = 0;
+  let hashLo = 0;
 
   for (let i = 0; i < CELL_COUNT; i++) {
-    if (b[i] !== 0 || near[i] === 0) continue;
-    scorePair(b, i, myMap, thMap, pair);
-    const my = pair[0];
-    const th = pair[1];
-    pushTop(myTop, my);
-    pushTop(thTop, th);
-    list.push({
-      i,
-      x: i % N,
-      y: (i - (i % N)) / N,
-      my,
-      th,
-      score: my + th * DEFENSE,
-    });
+    const p = b[i];
+    if (p === 0) continue;
+    hashHi = (hashHi ^ ZOB_HI[p * CELL_COUNT + i]) >>> 0;
+    hashLo = (hashLo ^ ZOB_LO[p * CELL_COUNT + i]) >>> 0;
+    const a = NEIGH1[i];
+    for (let k = 0; k < a.length; k++) n1[a[k]]++;
+    const c = NEIGH2[i];
+    for (let k = 0; k < c.length; k++) n2[c[k]]++;
   }
 
-  list.sort((a, c) => c.score - a.score);
-  if (list.length > limit) list.length = limit;
-  return { list, myBest: myTop[0], thBest: thTop[0], myTop, thTop };
+  const st: SearchState = {
+    b,
+    n1,
+    n2,
+    ds1,
+    ds2,
+    s1,
+    s2,
+    hashHi,
+    hashLo,
+    gen: resetTt(),
+  };
+
+  for (let i = 0; i < CELL_COUNT; i++) {
+    if (b[i] !== 0) continue;
+    for (let d = 0; d < 4; d++) updateDirScore(st, i, d);
+  }
+  return st;
 }
 
-/* ------------------------------------------------------------------ */
-/* 落子 / 撤销（维护 near 计数）                                       */
-/* ------------------------------------------------------------------ */
-
-function place(
-  b: Uint8Array,
-  n1: Uint8Array,
-  n2: Uint8Array,
-  i: number,
-  p: number,
-): void {
+function place(st: SearchState, i: number, p: number): void {
+  const b = st.b;
   b[i] = p;
+  st.s1[i] = 0;
+  st.s2[i] = 0;
+  for (let d = 0; d < 4; d++) {
+    const slot = d * CELL_COUNT + i;
+    st.ds1[slot] = 0;
+    st.ds2[slot] = 0;
+  }
+
+  st.hashHi = (st.hashHi ^ ZOB_HI[p * CELL_COUNT + i]) >>> 0;
+  st.hashLo = (st.hashLo ^ ZOB_LO[p * CELL_COUNT + i]) >>> 0;
+
   const a = NEIGH1[i];
+  const n1 = st.n1;
   for (let k = 0; k < a.length; k++) n1[a[k]]++;
   const c = NEIGH2[i];
+  const n2 = st.n2;
   for (let k = 0; k < c.length; k++) n2[c[k]]++;
+
+  // 只刷新 i 四个方向射线上的空点（每方向最多 8 格，且只算对应的单方向）
+  for (let d = 0; d < 4; d++) {
+    const base = (d * CELL_COUNT + i) * 9;
+    for (let k = 0; k < 4; k++) {
+      const j = RAYS[base + k];
+      if (j >= 0 && b[j] === 0) updateDirScore(st, j, d);
+    }
+    for (let k = 5; k < 9; k++) {
+      const j = RAYS[base + k];
+      if (j >= 0 && b[j] === 0) updateDirScore(st, j, d);
+    }
+  }
 }
 
-function unplace(b: Uint8Array, n1: Uint8Array, n2: Uint8Array, i: number): void {
+function unplace(st: SearchState, i: number): void {
+  const b = st.b;
+  const p = b[i];
   b[i] = 0;
+
+  st.hashHi = (st.hashHi ^ ZOB_HI[p * CELL_COUNT + i]) >>> 0;
+  st.hashLo = (st.hashLo ^ ZOB_LO[p * CELL_COUNT + i]) >>> 0;
+
   const a = NEIGH1[i];
+  const n1 = st.n1;
   for (let k = 0; k < a.length; k++) n1[a[k]]--;
   const c = NEIGH2[i];
+  const n2 = st.n2;
   for (let k = 0; k < c.length; k++) n2[c[k]]--;
+
+  for (let d = 0; d < 4; d++) updateDirScore(st, i, d);
+  for (let d = 0; d < 4; d++) {
+    const base = (d * CELL_COUNT + i) * 9;
+    for (let k = 0; k < 4; k++) {
+      const j = RAYS[base + k];
+      if (j >= 0 && b[j] === 0) updateDirScore(st, j, d);
+    }
+    for (let k = 5; k < 9; k++) {
+      const j = RAYS[base + k];
+      if (j >= 0 && b[j] === 0) updateDirScore(st, j, d);
+    }
+  }
 }
 
-/** 在 i 落子后是否直接连成五子。 */
+/* ------------------------------------------------------------------ */
+/* 零分配棋型与威胁检测                                                 */
+/* ------------------------------------------------------------------ */
+
 function winsAt(b: Uint8Array, i: number, p: number): boolean {
   const x = i % N;
   const y = (i - x) / N;
@@ -297,45 +350,15 @@ function winsAt(b: Uint8Array, i: number, p: number): boolean {
   return false;
 }
 
-/** 当前棋盘上轮到 p 时，能直接成五的落点（最多取 cap 个）。 */
-function immediateWins(
-  b: Uint8Array,
-  n1: Uint8Array,
-  p: number,
-  cap = 2,
-): number[] {
-  const out: number[] = [];
-  for (let i = 0; i < CELL_COUNT; i++) {
-    // 任何成五点都紧挨着己方棋子，扫距离 1 的邻居就够
-    if (b[i] !== 0 || n1[i] === 0) continue;
-    if (winsAt(b, i, p)) {
-      out.push(i);
-      if (out.length >= cap) break;
-    }
-  }
-  return out;
-}
-
-/* ------------------------------------------------------------------ */
-/* VCF：连续冲四取胜                                                   */
-/* ------------------------------------------------------------------ */
-
-interface VcfCtx {
-  nodes: number;
-  maxNodes: number;
-  deadline: number;
-  aborted: boolean;
-}
-
-/** 落子在 i 后（b[i] 已经是 p），本手形成了哪些“四”，以及是否直接成五。 */
-function threatAt(
+/** 落子在 i 后（b[i] 已经是 p），计算新形成的冲四点数量，写入 outFours。返回 -1 表示已直接成五。 */
+function countFoursAt(
   b: Uint8Array,
   i: number,
   p: number,
-): { win: boolean; fours: number[] } {
-  if (winsAt(b, i, p)) return { win: true, fours: [] };
-
-  const seen = new Set<number>();
+  outFours: Int16Array,
+): number {
+  if (winsAt(b, i, p)) return -1;
+  let count = 0;
 
   for (let d = 0; d < 4; d++) {
     const base = (d * CELL_COUNT + i) * 9;
@@ -363,11 +386,171 @@ function threatAt(
         }
       }
 
-      if (!blocked && own === 4 && empty === 1) seen.add(emptyAt);
+      if (!blocked && own === 4 && empty === 1) {
+        let dup = false;
+        for (let t = 0; t < count; t++) {
+          if (outFours[t] === emptyAt) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup && count < outFours.length) {
+          outFours[count++] = emptyAt;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+/** 测试 p 落在空点 i 能否形成活四/双四（两个及以上不同成五点）。 */
+const SCRATCH_FOURS = new Int16Array(8);
+
+function makesOpenFour(st: SearchState, i: number, p: number): boolean {
+  const b = st.b;
+  b[i] = p;
+  const cnt = countFoursAt(b, i, p, SCRATCH_FOURS);
+  b[i] = 0;
+  return cnt < 0 || cnt >= 2;
+}
+
+/* ------------------------------------------------------------------ */
+/* 轻量候选收集与叶子静态评估                                           */
+/* ------------------------------------------------------------------ */
+
+const DEFENSE = 0.94;
+
+interface EvalSummary {
+  my0: number;
+  my1: number;
+  my2: number;
+  th0: number;
+  th1: number;
+  th2: number;
+  hasAny: boolean;
+}
+
+const EVAL_SCRATCH: EvalSummary = {
+  my0: 0,
+  my1: 0,
+  my2: 0,
+  th0: 0,
+  th1: 0,
+  th2: 0,
+  hasAny: false,
+};
+
+function scanTopScores(st: SearchState, p: number): EvalSummary {
+  const b = st.b;
+  const n2 = st.n2;
+  const myS = p === 1 ? st.s1 : st.s2;
+  const thS = p === 1 ? st.s2 : st.s1;
+  let my0 = 0,
+    my1 = 0,
+    my2 = 0;
+  let th0 = 0,
+    th1 = 0,
+    th2 = 0;
+  let hasAny = false;
+
+  for (let i = 0; i < CELL_COUNT; i++) {
+    if (b[i] !== 0 || n2[i] === 0) continue;
+    hasAny = true;
+    const my = myS[i];
+    if (my > my2) {
+      if (my > my0) {
+        my2 = my1;
+        my1 = my0;
+        my0 = my;
+      } else if (my > my1) {
+        my2 = my1;
+        my1 = my;
+      } else {
+        my2 = my;
+      }
+    }
+    const th = thS[i];
+    if (th > th2) {
+      if (th > th0) {
+        th2 = th1;
+        th1 = th0;
+        th0 = th;
+      } else if (th > th1) {
+        th2 = th1;
+        th1 = th;
+      } else {
+        th2 = th;
+      }
     }
   }
 
-  return { win: false, fours: Array.from(seen) };
+  EVAL_SCRATCH.my0 = my0;
+  EVAL_SCRATCH.my1 = my1;
+  EVAL_SCRATCH.my2 = my2;
+  EVAL_SCRATCH.th0 = th0;
+  EVAL_SCRATCH.th1 = th1;
+  EVAL_SCRATCH.th2 = th2;
+  EVAL_SCRATCH.hasAny = hasAny;
+  return EVAL_SCRATCH;
+}
+
+function evalSummary(s: EvalSummary): number {
+  const my = s.my0 + s.my1 * 0.34 + s.my2 * 0.14;
+  const th = s.th0 + s.th1 * 0.42 + s.th2 * 0.18;
+  return my - th * 1.1;
+}
+
+/** 收集前 limit 个最高分候选点（直接用插入排序维护小顶集合，避免全量对象分配与 sort）。 */
+function collectTopMoves(
+  st: SearchState,
+  p: number,
+  limit: number,
+  hashMove: number,
+  outIdx: Int16Array,
+  outVal: Float64Array,
+): number {
+  const b = st.b;
+  const n2 = st.n2;
+  const myS = p === 1 ? st.s1 : st.s2;
+  const thS = p === 1 ? st.s2 : st.s1;
+  let len = 0;
+
+  for (let i = 0; i < CELL_COUNT; i++) {
+    if (b[i] !== 0 || n2[i] === 0) continue;
+    const score =
+      i === hashMove ? 1e12 : myS[i] + thS[i] * DEFENSE;
+    if (len < limit) {
+      let pos = len++;
+      while (pos > 0 && outVal[pos - 1] < score) {
+        outVal[pos] = outVal[pos - 1];
+        outIdx[pos] = outIdx[pos - 1];
+        pos--;
+      }
+      outVal[pos] = score;
+      outIdx[pos] = i;
+    } else if (score > outVal[len - 1]) {
+      let pos = len - 1;
+      while (pos > 0 && outVal[pos - 1] < score) {
+        outVal[pos] = outVal[pos - 1];
+        outIdx[pos] = outIdx[pos - 1];
+        pos--;
+      }
+      outVal[pos] = score;
+      outIdx[pos] = i;
+    }
+  }
+  return len;
+}
+
+/* ------------------------------------------------------------------ */
+/* VCF：连续冲四取胜（基于增量缓存点分，零 Set 分配）                    */
+/* ------------------------------------------------------------------ */
+
+interface VcfCtx {
+  nodes: number;
+  maxNodes: number;
+  deadline: number;
+  aborted: boolean;
 }
 
 function outOfVcfBudget(ctx: VcfCtx): boolean {
@@ -376,22 +559,15 @@ function outOfVcfBudget(ctx: VcfCtx): boolean {
     ctx.aborted = true;
     return true;
   }
-  // VCF 单节点可能很贵（要扫一批候选），每个节点都看一次时间
-  if (Date.now() > ctx.deadline) {
+  if ((ctx.nodes & 15) === 0 && Date.now() > ctx.deadline) {
     ctx.aborted = true;
     return true;
   }
   return false;
 }
 
-/**
- * 从 attacker 的视角找一条连续冲四的必胜路线。
- * 对手的应手是强制的：有且只有一个成五点时必须堵；没有成五点则无法防守。
- */
 function vcfSearch(
-  b: Uint8Array,
-  n1: Uint8Array,
-  n2: Uint8Array,
+  st: SearchState,
   attacker: number,
   depth: number,
   ctx: VcfCtx,
@@ -399,55 +575,78 @@ function vcfSearch(
   ctx.nodes++;
   if (outOfVcfBudget(ctx)) return null;
 
+  const b = st.b;
+  const n1 = st.n1;
   const opp = 3 - attacker;
+  const myS = attacker === 1 ? st.s1 : st.s2;
+  const oppS = attacker === 1 ? st.s2 : st.s1;
 
-  // 自己能直接成五，收工
-  const myWins = immediateWins(b, n1, attacker, 1);
-  if (myWins.length > 0) return [point(myWins[0])];
-
-  if (depth <= 0) return null;
-
-  // 对手已经有成五点：除了先成五（上面已判）就只能堵那一个点
-  const defWins = immediateWins(b, n1, opp, 2);
-  if (defWins.length >= 2) return null;
-  const forcedBlock = defWins.length === 1 ? defWins[0] : -1;
-
-  // 只考虑“能做出四”的落点，VCF 才叫 VCF；能做四的点必定紧挨着己方棋子
+  // 1) 自己能直接成五（利用缓存分数过滤，几乎零开销）
+  let oppWin1 = -1;
+  let oppWinCount = 0;
   for (let i = 0; i < CELL_COUNT; i++) {
     if (b[i] !== 0 || n1[i] === 0) continue;
-    if (forcedBlock >= 0 && i !== forcedBlock) continue;
+    if (myS[i] >= WIN_MOVE) return [point(i)];
+    if (oppS[i] >= WIN_MOVE) {
+      oppWin1 = i;
+      oppWinCount++;
+    }
+  }
 
-    place(b, n1, n2, i, attacker);
-    const threat = threatAt(b, i, attacker);
+  if (depth <= 0) return null;
+  if (oppWinCount >= 2) return null;
+  const forcedBlock = oppWinCount === 1 ? oppWin1 : -1;
 
-    if (threat.win) {
-      unplace(b, n1, n2, i);
+  // 2) 只检查缓存分 >= FOUR_THRESHOLD 的冲四候选点（通常仅 0~4 个）
+  const foursBuf = new Int16Array(8);
+  const candidates: number[] = [];
+  if (forcedBlock >= 0) {
+    if (myS[forcedBlock] >= FOUR_THRESHOLD) candidates.push(forcedBlock);
+  } else {
+    for (let i = 0; i < CELL_COUNT; i++) {
+      if (b[i] !== 0 || n1[i] === 0) continue;
+      if (myS[i] >= FOUR_THRESHOLD) candidates.push(i);
+    }
+  }
+
+  for (let c = 0; c < candidates.length; c++) {
+    const i = candidates[c];
+    place(st, i, attacker);
+    const cnt = countFoursAt(b, i, attacker, foursBuf);
+
+    if (cnt < 0) {
+      unplace(st, i);
       return [point(i)];
     }
-    if (threat.fours.length === 0) {
-      unplace(b, n1, n2, i);
+    if (cnt === 0) {
+      unplace(st, i);
       continue;
     }
 
-    // 对手若有自己的成五点，会先成五；除非我们这手是活四/双四（两处成五）
-    const oppWins = immediateWins(b, n1, opp, 1);
-    if (oppWins.length > 0) {
-      unplace(b, n1, n2, i);
+    // 检查对手是否已有立即成五点
+    let oppCanWin = false;
+    for (let j = 0; j < CELL_COUNT; j++) {
+      if (b[j] === 0 && n1[j] > 0 && oppS[j] >= WIN_MOVE) {
+        oppCanWin = true;
+        break;
+      }
+    }
+    if (oppCanWin) {
+      unplace(st, i);
       continue;
     }
 
-    // 活四：两个成五点，对手堵不过来
-    if (threat.fours.length >= 2) {
-      unplace(b, n1, n2, i);
+    // 活四/双四：两个及以上成五点，必胜
+    if (cnt >= 2) {
+      unplace(st, i);
       return [point(i)];
     }
 
-    // 冲四：对手只有唯一应手
-    const block = threat.fours[0];
-    place(b, n1, n2, block, opp);
-    const rest = vcfSearch(b, n1, n2, attacker, depth - 1, ctx);
-    unplace(b, n1, n2, block);
-    unplace(b, n1, n2, i);
+    const block = foursBuf[0];
+    place(st, block, opp);
+    const rest = vcfSearch(st, attacker, depth - 1, ctx);
+    unplace(st, block);
+    unplace(st, i);
 
     if (rest) return [point(i), ...rest];
     if (ctx.aborted) return null;
@@ -457,7 +656,7 @@ function vcfSearch(
 }
 
 /* ------------------------------------------------------------------ */
-/* 搜索                                                                */
+/* Alpha-Beta Negamax + 置换表                                         */
 /* ------------------------------------------------------------------ */
 
 interface Ctx {
@@ -473,37 +672,28 @@ function outOfBudget(ctx: Ctx): boolean {
     ctx.aborted = true;
     return true;
   }
-  // 节点成本不算低，每个节点都看一次时间，宁可少搜一层也不越过单次调用预算
-  if (Date.now() > ctx.deadline) {
+  if ((ctx.nodes & 31) === 0 && Date.now() > ctx.deadline) {
     ctx.aborted = true;
     return true;
   }
   return false;
 }
 
-/**
- * 静态评估：双方最好的几个落点价值之差。
- * 取前三个而不是只取一个，才能看见“双三 / 四三”这类多点威胁。
- */
-function evalTops(myTop: readonly number[], thTop: readonly number[]): number {
-  const my = myTop[0] + myTop[1] * 0.34 + myTop[2] * 0.14;
-  const th = thTop[0] + thTop[1] * 0.42 + thTop[2] * 0.18;
-  return my - th * 1.1;
-}
+const MAX_PLY = 16;
+const MOVE_IDX_POOL: Int16Array[] = Array.from(
+  { length: MAX_PLY },
+  () => new Int16Array(16),
+);
+const MOVE_VAL_POOL: Float64Array[] = Array.from(
+  { length: MAX_PLY },
+  () => new Float64Array(16),
+);
 
-/** 叶子处需要重新分析时使用（如刚补了一手强制防守）。 */
-function staticEval(b: Uint8Array, near: Uint8Array, p: number): number {
-  const { myTop, thTop } = analyze(b, near, p, 3);
-  return evalTops(myTop, thTop);
-}
-
-/** 从 p 的视角返回局面分数（正数对 p 有利）。 */
 function negamax(
-  b: Uint8Array,
-  n1: Uint8Array,
-  n2: Uint8Array,
+  st: SearchState,
   p: number,
   depth: number,
+  ply: number,
   alpha: number,
   beta: number,
   ctx: Ctx,
@@ -511,96 +701,142 @@ function negamax(
   ctx.nodes++;
   if (outOfBudget(ctx)) return 0;
 
+  const origAlpha = alpha;
+  const keyHi = p === 1 ? st.hashHi : (st.hashHi ^ ZOB_TURN_HI) >>> 0;
+  const keyLo = p === 1 ? st.hashLo : (st.hashLo ^ ZOB_TURN_LO) >>> 0;
+  const ttIdx = keyLo & TT_MASK;
+  let hashMove = -1;
+
+  if (
+    ttGenArr[ttIdx] === st.gen &&
+    ttKeyHi[ttIdx] === keyHi &&
+    ttKeyLo[ttIdx] === keyLo
+  ) {
+    hashMove = ttMove[ttIdx];
+    if (ttDepth[ttIdx] >= depth) {
+      const f = ttFlag[ttIdx];
+      const sc = ttScore[ttIdx];
+      if (f === TT_EXACT) return sc;
+      if (f === TT_LOWER) {
+        if (sc > alpha) alpha = sc;
+      } else if (f === TT_UPPER) {
+        if (sc < beta) beta = sc;
+      }
+      if (alpha >= beta) return sc;
+    }
+  }
+
   const opp = 3 - p;
-  // 距离 2 以内的候选足够覆盖所有成五、堵四和近身防守点
-  const { list, myBest, thBest, myTop, thTop } = analyze(
-    b,
-    n2,
-    p,
-    depth >= 3 ? 10 : 8,
-  );
+  const top = scanTopScores(st, p);
+  if (!top.hasAny) return 0;
 
-  if (list.length === 0) return 0;
-  // 自己能成五：直接取胜，越早越好
-  if (myBest >= WIN_MOVE) return FIVE + depth * 10_000;
+  // 自己能直接成五
+  if (top.my0 >= WIN_MOVE) return FIVE + depth * 10_000;
 
-  if (thBest >= WIN_MOVE) {
-    const blocks = list.filter((m) => m.th >= WIN_MOVE);
-    // 对手有两个不同的成五点，堵一个另一个仍会输
-    if (blocks.length >= 2) return -(FIVE + depth * 10_000);
+  const b = st.b;
+  const n2 = st.n2;
+  const myS = p === 1 ? st.s1 : st.s2;
+  const thS = p === 1 ? st.s2 : st.s1;
 
-    if (depth === 0 || outOfBudget(ctx)) {
-      // 叶子处做一次静态延伸：假定堵住后由对手评估，避免把“可堵的四”当成必败
+  // 对手有成五点：必须堵
+  if (top.th0 >= WIN_MOVE) {
+    let block1 = -1;
+    let blockCount = 0;
+    for (let i = 0; i < CELL_COUNT; i++) {
+      if (b[i] === 0 && n2[i] > 0 && thS[i] >= WIN_MOVE) {
+        block1 = i;
+        blockCount++;
+        if (blockCount >= 2) return -(FIVE + depth * 10_000);
+      }
+    }
+    if (block1 >= 0) {
+      place(st, block1, p);
+      let v: number;
+      if (depth === 0 || outOfBudget(ctx)) {
+        v = -evalSummary(scanTopScores(st, opp));
+      } else {
+        v = -negamax(st, opp, depth - 1, ply + 1, -beta, -alpha, ctx);
+      }
+      unplace(st, block1);
+      return v;
+    }
+  }
+
+  // 自己能做活四/双四：等价必胜
+  if (top.my0 >= FOUR_THRESHOLD) {
+    for (let i = 0; i < CELL_COUNT; i++) {
+      if (b[i] === 0 && n2[i] > 0 && myS[i] >= FOUR_THRESHOLD) {
+        if (makesOpenFour(st, i, p)) return FIVE + depth * 10_000;
+      }
+    }
+  }
+
+  // 对手下一步能做活四：必须占住危险点
+  let forcedCount = 0;
+  const idxBuf = MOVE_IDX_POOL[ply < MAX_PLY ? ply : MAX_PLY - 1];
+  const valBuf = MOVE_VAL_POOL[ply < MAX_PLY ? ply : MAX_PLY - 1];
+
+  if (top.th0 >= FOUR_THRESHOLD) {
+    for (let i = 0; i < CELL_COUNT; i++) {
+      if (b[i] === 0 && n2[i] > 0 && thS[i] >= FOUR_THRESHOLD) {
+        if (makesOpenFour(st, i, opp)) {
+          if (forcedCount < idxBuf.length) idxBuf[forcedCount++] = i;
+        }
+      }
+    }
+    if (forcedCount > 0 && (depth === 0 || outOfBudget(ctx))) {
       let best = -Infinity;
-      for (const m of blocks) {
-        place(b, n1, n2, m.i, p);
-        const v = -staticEval(b, n2, opp);
-        unplace(b, n1, n2, m.i);
+      for (let k = 0; k < forcedCount; k++) {
+        const m = idxBuf[k];
+        place(st, m, p);
+        const v = -evalSummary(scanTopScores(st, opp));
+        unplace(st, m);
         if (v > best) best = v;
       }
       return best;
     }
-
-    let best = -Infinity;
-    for (const m of blocks) {
-      place(b, n1, n2, m.i, p);
-      const v = -negamax(b, n1, n2, opp, depth - 1, -beta, -alpha, ctx);
-      unplace(b, n1, n2, m.i);
-      if (v > best) best = v;
-      if (best > alpha) alpha = best;
-      if (alpha >= beta) break;
-      if (outOfBudget(ctx)) break;
-    }
-    return best;
   }
 
-  // 自己能做活四：两个成五点，对手堵不住，等价于已经赢了
-  if (myBest >= 100_000) {
-    const mine = openFourPoints(b, n1, n2, list, p);
-    if (mine.length > 0) return FIVE + depth * 10_000;
-  }
-
-  // 对手下一步能做活四：必须占住能形成活四的点。活三有两个端点，
-  // 堵任意一端后另一端只能做冲四，所以这里不能因为候选多于一个就判负；
-  // 真正的双三威胁会在下一层被识别出来。
-  let moves = list;
-  if (thBest >= 100_000) {
-    const danger = openFourPoints(b, n1, n2, list, opp);
-    if (danger.length > 0) {
-      const must = new Set<number>();
-      for (const m of danger) must.add(m.i);
-      const block = list.filter((m) => must.has(m.i));
-      if (block.length > 0) {
-        if (depth === 0 || outOfBudget(ctx)) {
-          let best = -Infinity;
-          for (const m of block) {
-            place(b, n1, n2, m.i, p);
-            const v = -staticEval(b, n2, opp);
-            unplace(b, n1, n2, m.i);
-            if (v > best) best = v;
-          }
-          return best;
-        }
-        moves = block;
-      }
-    }
-  }
-
+  // 叶子节点零分配快速返回
   if (depth === 0 || outOfBudget(ctx)) {
-    return evalTops(myTop, thTop);
+    return evalSummary(top);
   }
+
+  let count = forcedCount;
+  if (count === 0) {
+    const width = depth >= 3 ? 10 : 8;
+    count = collectTopMoves(st, p, width, hashMove, idxBuf, valBuf);
+  }
+  if (count === 0) return 0;
 
   let best = -Infinity;
-  for (const m of moves) {
-    place(b, n1, n2, m.i, p);
-    const v = -negamax(b, n1, n2, opp, depth - 1, -beta, -alpha, ctx);
-    unplace(b, n1, n2, m.i);
-    if (v > best) best = v;
+  let bestIdx = idxBuf[0];
+
+  for (let k = 0; k < count; k++) {
+    const m = idxBuf[k];
+    place(st, m, p);
+    const v = -negamax(st, opp, depth - 1, ply + 1, -beta, -alpha, ctx);
+    unplace(st, m);
+    if (ctx.aborted) return best === -Infinity ? 0 : best;
+    if (v > best) {
+      best = v;
+      bestIdx = m;
+    }
     if (best > alpha) alpha = best;
     if (alpha >= beta) break;
-    if (outOfBudget(ctx)) break;
   }
-  return best === -Infinity ? staticEval(b, n2, p) : best;
+
+  if (!ctx.aborted) {
+    ttGenArr[ttIdx] = st.gen;
+    ttKeyHi[ttIdx] = keyHi;
+    ttKeyLo[ttIdx] = keyLo;
+    ttDepth[ttIdx] = depth;
+    ttMove[ttIdx] = bestIdx;
+    ttScore[ttIdx] = Math.round(best);
+    ttFlag[ttIdx] =
+      best <= origAlpha ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
+  }
+  return best;
 }
 
 /* ------------------------------------------------------------------ */
@@ -617,24 +853,6 @@ function point(i: number): AiChoice {
   return { x, y: (i - x) / N };
 }
 
-function buildNear(b: Uint8Array): { n1: Uint8Array; n2: Uint8Array } {
-  const n1 = new Uint8Array(CELL_COUNT);
-  const n2 = new Uint8Array(CELL_COUNT);
-  for (let i = 0; i < CELL_COUNT; i++) {
-    if (b[i] === 0) continue;
-    const a = NEIGH1[i];
-    for (let k = 0; k < a.length; k++) n1[a[k]]++;
-    const c = NEIGH2[i];
-    for (let k = 0; k < c.length; k++) n2[c[k]]++;
-  }
-  return { n1, n2 };
-}
-
-/**
- * 单步搜索的预算与随机源。默认取档位设定；测试里把时间预算放大、
- * 随机源换成固定种子，同一局就能逐手复现（否则搜到哪一层取决于
- * 机器快慢，简单档还会随机挑点，自对弈结果无法重现）。
- */
 export interface MoveOptions {
   /** 搜索节点上限 */
   maxNodes?: number;
@@ -645,15 +863,11 @@ export interface MoveOptions {
 }
 
 interface LevelConfig {
-  /** 最大搜索层数；简单档为 0（随机） */
   depth: number;
   maxNodes: number;
   deadlineMs: number;
-  /** VCF 搜索深度，0 表示不启用 */
   vcfDepth: number;
-  /** 根节点最多保留的候选数 */
   rootWidth: number;
-  /** 地狱档：用对手 VCF 过滤多少个根候选 */
   vcfDefense: number;
 }
 
@@ -668,63 +882,39 @@ const LEVELS: Record<Difficulty, LevelConfig> = {
   },
   normal: {
     depth: 2,
-    maxNodes: 8_000,
-    deadlineMs: 160,
+    maxNodes: 6_000,
+    deadlineMs: 70,
     vcfDepth: 0,
     rootWidth: 8,
     vcfDefense: 0,
   },
   hard: {
-    depth: 6,
-    maxNodes: 20_000,
-    deadlineMs: 480,
+    depth: 5,
+    maxNodes: 16_000,
+    deadlineMs: 160,
     vcfDepth: 12,
     rootWidth: 10,
     vcfDefense: 0,
   },
   hell: {
     depth: 6,
-    maxNodes: 30_000,
-    deadlineMs: 1_500,
+    maxNodes: 28_000,
+    deadlineMs: 280,
     vcfDepth: 16,
-    rootWidth: 10,
+    rootWidth: 12,
     vcfDefense: 10,
   },
 };
 
-function pickEasy(list: Candidate[], random: () => number): AiChoice {
-  const top = list.slice(0, 3);
+function pickEasy(pool: readonly number[], random: () => number): AiChoice {
   const r = random();
   const pick = r < 0.55 ? 0 : r < 0.85 ? 1 : 2;
-  const m = top[Math.min(pick, top.length - 1)];
-  return { x: m.x, y: m.y };
-}
-
-/**
- * 从候选点里挑出“落子后能做出活四/双四”的点。活四有两个成五点，
- * 对手堵不住，等价于下一手必胜。只复查分数已经接近四的候选，成本很低。
- */
-function openFourPoints(
-  b: Uint8Array,
-  n1: Uint8Array,
-  n2: Uint8Array,
-  list: readonly Candidate[],
-  p: number,
-): Candidate[] {
-  const out: Candidate[] = [];
-  for (const m of list) {
-    if ((p === 1 ? m.my : m.th) < 100_000) continue;
-    place(b, n1, n2, m.i, p);
-    const threat = threatAt(b, m.i, p);
-    unplace(b, n1, n2, m.i);
-    if (threat.fours.length >= 2) out.push(m);
-  }
-  return out;
+  return point(pool[Math.min(pick, pool.length - 1)]);
 }
 
 /**
  * 计算最佳落子。棋盘为满盘或无可下点时返回 null。
- * 时间复杂度受节点与时间预算约束（地狱档最坏约 1.5s）。
+ * 增量评分 + Zobrist 置换表使困难/地狱档在保证强度的同时显著缩短耗时。
  */
 export function findBestMove(
   board: readonly number[],
@@ -732,50 +922,62 @@ export function findBestMove(
   level: Difficulty,
   options?: MoveOptions,
 ): AiChoice | null {
-  const b = Uint8Array.from(board);
-  const { n1, n2 } = buildNear(b);
-  const config = LEVELS[level] ?? LEVELS.normal;
-
   let stones = 0;
-  for (let i = 0; i < CELL_COUNT; i++) if (b[i] !== 0) stones++;
+  for (let i = 0; i < CELL_COUNT; i++) if (board[i] !== 0) stones++;
   if (stones === 0) return { x: 7, y: 7 };
   if (stones === CELL_COUNT) return null;
 
-  const root = analyze(b, n2, player, config.rootWidth);
-  if (root.list.length === 0) {
-    for (let i = 0; i < CELL_COUNT; i++) {
-      if (b[i] === 0) return point(i);
-    }
+  const st = initState(board);
+  const config = LEVELS[level] ?? LEVELS.normal;
+  const myS = player === 1 ? st.s1 : st.s2;
+  const thS = player === 1 ? st.s2 : st.s1;
+
+  const rootIdx = new Int16Array(config.rootWidth);
+  const rootVal = new Float64Array(config.rootWidth);
+  const rootLen = collectTopMoves(st, player, config.rootWidth, -1, rootIdx, rootVal);
+  if (rootLen === 0) {
+    for (let i = 0; i < CELL_COUNT; i++) if (st.b[i] === 0) return point(i);
     return null;
   }
 
   // 1) 能赢就赢
-  for (const m of root.list) {
-    if (m.my >= WIN_MOVE) return { x: m.x, y: m.y };
+  for (let k = 0; k < rootLen; k++) {
+    if (myS[rootIdx[k]] >= WIN_MOVE) return point(rootIdx[k]);
   }
   // 2) 对手能赢必须堵
-  const blocks = root.list.filter((m) => m.th >= WIN_MOVE);
-  let pool = blocks.length > 0 ? blocks : root.list;
+  const blocks: number[] = [];
+  for (let k = 0; k < rootLen; k++) {
+    if (thS[rootIdx[k]] >= WIN_MOVE) blocks.push(rootIdx[k]);
+  }
 
-  // 2.5) 自己能做出活四就直接赢；对手下一步能做出活四则必须堵住那个点。
+  let pool: number[] =
+    blocks.length > 0 ? blocks : Array.from(rootIdx.subarray(0, rootLen));
+
+  // 2.5) 自己能做出活四/双四就直接赢；对手下一步能做出活四则必须堵住那个点
   if (blocks.length === 0) {
-    const mine = openFourPoints(b, n1, n2, root.list, player);
-    if (mine.length > 0) return { x: mine[0].x, y: mine[0].y };
+    for (let k = 0; k < rootLen; k++) {
+      const m = rootIdx[k];
+      if (myS[m] >= FOUR_THRESHOLD && makesOpenFour(st, m, player)) {
+        return point(m);
+      }
+    }
   }
 
   if (level !== "normal" && blocks.length === 0) {
-    const danger = openFourPoints(b, n1, n2, root.list, 3 - player);
-    if (danger.length > 0) {
-      const must = new Set<number>();
-      for (const m of danger) must.add(m.i);
-      const filtered = pool.filter((m) => must.has(m.i));
-      if (filtered.length > 0) pool = filtered;
+    const danger: number[] = [];
+    for (let k = 0; k < rootLen; k++) {
+      const m = rootIdx[k];
+      if (thS[m] >= FOUR_THRESHOLD && makesOpenFour(st, m, 3 - player)) {
+        danger.push(m);
+      }
     }
+    if (danger.length > 0) pool = danger;
   }
 
   if (level === "easy") {
     return pickEasy(pool, options?.random ?? Math.random);
   }
+  if (pool.length === 1) return point(pool[0]);
 
   const deadlineMs = options?.deadlineMs ?? config.deadlineMs;
   const maxNodes = options?.maxNodes ?? config.maxNodes;
@@ -785,15 +987,14 @@ export function findBestMove(
   if (config.vcfDepth > 0) {
     const vcfCtx: VcfCtx = {
       nodes: 0,
-      // VCF 是战术搜索，给它的预算不宜挤占主搜索
       maxNodes: Math.min(1_800, Math.max(200, Math.floor(maxNodes * 0.1))),
       deadline: Math.min(
         deadline,
-        Date.now() + Math.min(360, Math.max(60, deadlineMs * 0.25)),
+        Date.now() + Math.min(90, Math.max(30, deadlineMs * 0.25)),
       ),
       aborted: false,
     };
-    const win = vcfSearch(b, n1, n2, player, config.vcfDepth, vcfCtx);
+    const win = vcfSearch(st, player, config.vcfDepth, vcfCtx);
     if (win && win.length > 0) return win[0];
   }
 
@@ -804,65 +1005,63 @@ export function findBestMove(
       maxNodes: Math.min(1_200, Math.max(160, Math.floor(maxNodes * 0.06))),
       deadline: Math.min(
         deadline,
-        Date.now() + Math.min(260, Math.max(50, deadlineMs * 0.2)),
+        Date.now() + Math.min(70, Math.max(25, deadlineMs * 0.2)),
       ),
       aborted: false,
     };
-    const oppVcf = vcfSearch(b, n1, n2, 3 - player, config.vcfDepth, probeCtx);
+    const oppVcf = vcfSearch(st, 3 - player, config.vcfDepth, probeCtx);
 
     if (oppVcf) {
-      // 只有挡住对手 VCF 路线上的关键点才算防守；单纯做自己的冲四
-      // 只是拖一手，对手挡完仍会继续 VCF，不能算“安全”。
       const key = new Set<number>();
       for (const c of oppVcf) key.add(c.y * N + c.x);
 
-      const safe: Candidate[] = [];
-      const check = pool.slice(0, config.vcfDefense);
-      for (const m of check) {
+      const safe: number[] = [];
+      const limit = Math.min(pool.length, config.vcfDefense);
+      for (let k = 0; k < limit; k++) {
         if (Date.now() > deadline) break;
-        const inKey = key.has(m.i);
-        if (!inKey) continue;
-        place(b, n1, n2, m.i, player);
+        const m = pool[k];
+        if (!key.has(m)) continue;
+        place(st, m, player);
         const ctx: VcfCtx = {
           nodes: 0,
           maxNodes: 260,
-          deadline: Math.min(deadline, Date.now() + 80),
+          deadline: Math.min(deadline, Date.now() + 35),
           aborted: false,
         };
-        const still = vcfSearch(b, n1, n2, 3 - player, config.vcfDepth, ctx);
-        unplace(b, n1, n2, m.i);
+        const still = vcfSearch(st, 3 - player, config.vcfDepth, ctx);
+        unplace(st, m);
         if (!still) safe.push(m);
       }
       if (safe.length > 0) pool = safe;
     }
   }
 
-  // 5) 迭代加深：每层都保留一个完整答案，超时就用上一层
-  const searched = pool.length > config.rootWidth ? pool.slice(0, config.rootWidth) : pool;
-  if (Date.now() >= deadline) {
-    return { x: searched[0].x, y: searched[0].y };
+  // 5) 逐层迭代加深 + PV 招法排序：每层先搜上一层最佳着以最大化剪枝
+  const searched = pool.slice(0, config.rootWidth);
+  if (searched.length === 1 || Date.now() >= deadline) {
+    return point(searched[0]);
   }
 
   const ctx: Ctx = { nodes: 0, maxNodes, deadline, aborted: false };
-
   let bestMove = searched[0];
   let bestScore = -Infinity;
 
-  for (let depth = 2; depth <= config.depth; depth += 2) {
+  for (let depth = 2; depth <= config.depth; depth++) {
     let layerBest = searched[0];
     let layerScore = -Infinity;
     let alpha = -Infinity;
 
-    for (const m of searched) {
-      place(b, n1, n2, m.i, player);
-      const v = -negamax(b, n1, n2, 3 - player, depth - 1, -Infinity, -alpha, ctx);
-      unplace(b, n1, n2, m.i);
+    for (let k = 0; k < searched.length; k++) {
+      const m = searched[k];
+      place(st, m, player);
+      const v = -negamax(st, 3 - player, depth - 1, 1, -Infinity, -alpha, ctx);
+      unplace(st, m);
+      if (ctx.aborted) break;
       if (v > layerScore) {
         layerScore = v;
         layerBest = m;
       }
       if (v > alpha) alpha = v;
-      if (ctx.aborted) break;
     }
 
     if (ctx.aborted) break;
@@ -870,16 +1069,21 @@ export function findBestMove(
     bestMove = layerBest;
     bestScore = layerScore;
 
-    // 已经算到必胜/必败，继续加深意义不大
+    // PV 排序：把本层最优移到第一位，下一层能第一时间触发大幅剪枝
+    const at = searched.indexOf(bestMove);
+    if (at > 0) {
+      searched.splice(at, 1);
+      searched.unshift(bestMove);
+    }
+
     if (bestScore >= FIVE || bestScore <= -FIVE) break;
   }
 
-  return { x: bestMove.x, y: bestMove.y };
+  return point(bestMove);
 }
 
 /**
  * 兜底落子：AI 计算异常或超时预算时使用，保证轮次永远能继续。
- * 优先落在已有棋子旁边，否则取任意空点。
  */
 export function fallbackMove(board: readonly number[]): AiChoice | null {
   for (let i = 0; i < CELL_COUNT; i++) {
@@ -896,10 +1100,7 @@ export function fallbackMove(board: readonly number[]): AiChoice | null {
     }
   }
   for (let i = 0; i < CELL_COUNT; i++) {
-    if (board[i] === 0) {
-      const x = i % N;
-      return { x, y: (i - x) / N };
-    }
+    if (board[i] === 0) return point(i);
   }
   return null;
 }

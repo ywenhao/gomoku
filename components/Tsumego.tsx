@@ -1,5 +1,4 @@
 import {
-  Input,
   Scroll,
   Text,
   View,
@@ -7,6 +6,7 @@ import {
   effect,
   signal,
 } from "nsh";
+import { Input } from "nsh/base";
 import { Board, type BoardMark } from "./Board";
 import { C, PressButton, Segmented, StoneDot } from "./ui";
 import {
@@ -200,6 +200,7 @@ function ProblemList(props: {
   solved: readonly string[];
   onOpen: (problem: TsumegoProblem) => void;
   onBack: () => void;
+  embedded?: boolean;
 }) {
   const level = signal<"全部" | Difficulty>("全部");
   const region = signal<TsumegoRegion>("全部");
@@ -247,16 +248,18 @@ function ProblemList(props: {
         paddingBottom: 24,
       }}
     >
-      <View style={{ width: "100%", maxWidth: 560 }}>
-        <Header
-          title="残局挑战"
-          sub={`死活 · 手筋 · 420 道 · 已解 ${solvedCount()} 道`}
-          onBack={props.onBack}
-        />
+      <View style={{ width: "100%", maxWidth: 620 }}>
+        <If when={!props.embedded}>
+          <Header
+            title="残局挑战"
+            sub={`死活 · 手筋 · 420 道 · 已解 ${solvedCount()} 道`}
+            onBack={props.onBack}
+          />
+        </If>
 
         <View
           style={{
-            marginTop: 14,
+            marginTop: props.embedded ? 8 : 14,
             padding: 13,
             borderRadius: 16,
             borderWidth: 1,
@@ -265,17 +268,29 @@ function ProblemList(props: {
             gap: 10,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <StoneDot player={1} size={16} />
-            <Text style={{ fontSize: 12.5, color: C.ink, fontWeight: "600" }}>
-              从角部开始，先算清变化再落子
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <StoneDot player={1} size={15} />
+              <Text style={{ fontSize: 12.5, color: C.ink, fontWeight: "600" }}>
+                围棋死活 · 手筋 · 420 道
+              </Text>
+            </View>
+            <Text style={{ fontSize: 11, color: C.success, fontWeight: "600" }}>
+              已解 {solvedCount()} / {TSUMEGO_PROBLEMS.length}
             </Text>
           </View>
           <Input
             testID="tsumego-search"
             value={text()}
             placeholder="搜索题名、题号或系列"
-            onChange={(value) => text.set(value)}
+            onChange={(e) => text.set(e.value)}
             style={{
               width: "100%",
               paddingVertical: 8,
@@ -578,9 +593,9 @@ function ProblemView(props: {
           justifyContent: "center",
           paddingVertical: 4,
         }}
-        onLayout={(bounds) => {
-          const w = bounds.size.width;
-          const h = bounds.size.height;
+        onLayout={(e) => {
+          const w = e.bounds.size.width;
+          const h = e.bounds.size.height;
           const s = Math.max(0, Math.floor(Math.min(w, h, 560)));
           if (s !== boardSize()) boardSize.set(s);
         }}
@@ -677,8 +692,16 @@ export function Tsumego(props: {
   solved: readonly string[];
   onSolved: (id: string) => void;
   onBack: () => void;
+  embedded?: boolean;
+  onActiveChange?: (solving: boolean) => void;
 }) {
   const selected = signal<TsumegoProblem | null>(null);
+
+  effect(() => {
+    const active = selected() !== null;
+    props.onActiveChange?.(active);
+    return () => props.onActiveChange?.(false);
+  });
 
   function neighbor(dir: -1 | 1) {
     const p = selected();

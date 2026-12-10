@@ -72,3 +72,23 @@ test("骰子重放确定，损坏动作、非法布阵与伪造时限被拒绝",
     ),
   ).toBe(null);
 });
+
+test("所有棋种地狱档 AI 单步响应迅速且走法合法", () => {
+  const cases: [ExtraKind, number][] = [
+    ["connect6", 200],
+    ["ludo", 120],
+    ["checkers", 200],
+    ["chess", 500],
+    ["xiangqi", 500],
+    ["junqi", 150],
+  ];
+  for (const [kind, limitMs] of cases) {
+    const m = createMatch(kind);
+    const t0 = Date.now();
+    const a = matchAi(m, "hell");
+    const dt = Date.now() - t0;
+    expect(a).not.toBe(null);
+    expect(applyAction(m, a!)).not.toBe(null);
+    expect(dt < limitMs).toBe(true);
+  }
+});

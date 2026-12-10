@@ -22,7 +22,7 @@ async function homePvp(app: Awaited<ReturnType<typeof open>>) {
   await app.press("id:seg-pvp");
 }
 
-test("首页是「弈境」：多棋类入口、AI 观战、残局、学棋与棋谱库都在首屏", async () => {
+test("首页是「弈境」：底部四栏导航、八棋类选择与配置开局都在首屏", async () => {
   const app = await launch();
   const texts = app.texts();
   expect(texts).toContain("弈境");
@@ -30,15 +30,16 @@ test("首页是「弈境」：多棋类入口、AI 观战、残局、学棋与�
   expect(texts).toContain("五子棋");
   expect(texts).toContain("围棋");
   expect(has(texts, "AI 观战")).toBe(true);
-  expect(has(texts, "残局挑战")).toBe(true);
+  expect(has(texts, "残局")).toBe(true);
   expect(has(texts, "学棋")).toBe(true);
-  expect(has(texts, "棋谱库")).toBe(true);
+  expect(has(texts, "棋斋")).toBe(true);
   expect(app.shows("id:seg-game-gomoku")).toBe(true);
   expect(app.shows("id:seg-game-go")).toBe(true);
   expect(app.shows("id:home-aiai")).toBe(true);
-  expect(app.shows("id:home-tsumego")).toBe(true);
-  expect(app.shows("id:home-learn")).toBe(true);
-  expect(app.shows("id:home-records")).toBe(true);
+  expect(app.shows("id:nav-play")).toBe(true);
+  expect(app.shows("id:nav-puzzles")).toBe(true);
+  expect(app.shows("id:nav-learn")).toBe(true);
+  expect(app.shows("id:nav-vault")).toBe(true);
   // 围棋路数只在选围棋时出现
   expect(app.shows("id:go-19")).toBe(false);
   await app.press("id:seg-game-go");
@@ -156,17 +157,17 @@ test("AI 观战约两秒一手，能暂停、逐步回看、整局回放并保�
   expect(has(app.texts(), "0 手")).toBe(true);
 
   // 不到 2 秒不落子，过了 2 秒走第一手
-  await app.clock.runFor(1700);
+  await app.clock!.runFor(1700);
   expect(has(app.texts(), "0 手")).toBe(true);
-  await app.clock.runFor(400);
+  await app.clock!.runFor(400);
   await app.waitUntil(() => has(app.texts(), "1 手"));
 
-  await app.clock.runFor(2200);
+  await app.clock!.runFor(2200);
   await app.waitUntil(() => has(app.texts(), "2 手"));
 
   await app.press("id:aiai-pause");
   expect(has(app.texts(), "已暂停")).toBe(true);
-  await app.clock.runFor(6000);
+  await app.clock!.runFor(6000);
   expect(has(app.texts(), "2 手")).toBe(true);
 
   // 上一步可以退到起点，起点与终点两侧的边界按钮禁用
@@ -184,7 +185,7 @@ test("AI 观战约两秒一手，能暂停、逐步回看、整局回放并保�
   // 整局回放：从起点自动走到终点后停下
   await app.press("id:aiai-replay");
   await app.waitUntil(() => has(app.texts(), "整局回放"));
-  await app.clock.runFor(1500);
+  await app.clock!.runFor(1500);
   await app.waitUntil(() => has(app.texts(), "第 2 / 2 手"));
 
   // 保存棋谱，再进棋谱库回放与删除
@@ -199,8 +200,8 @@ test("AI 观战约两秒一手，能暂停、逐步回看、整局回放并保�
 
   await app.press("id:open-menu");
   await app.press("id:menu-home");
-  await app.waitFor("id:home-records");
-  await app.press("id:home-records");
+  await app.waitFor("id:nav-vault");
+  await app.press("id:nav-vault");
   await app.waitFor("id:records-screen");
   expect(has(app.texts(), "1 份")).toBe(true);
   await app.press(`id:record-open-${saved.id}`);
@@ -236,16 +237,16 @@ test("围棋AI 观战也能暂停、回看并保存棋谱", async () => {
   expect(has(app.texts(), "AI 观战")).toBe(true);
   expect(has(app.texts(), "9 路")).toBe(true);
 
-  await app.clock.runFor(1800);
+  await app.clock!.runFor(1800);
   expect(has(app.texts(), "0 手")).toBe(true);
-  await app.clock.runFor(400);
+  await app.clock!.runFor(400);
   await app.waitUntil(() => has(app.texts(), "1 手"));
-  await app.clock.runFor(2000);
+  await app.clock!.runFor(2000);
   await app.waitUntil(() => has(app.texts(), "2 手"));
 
   await app.press("id:go-pause");
   expect(has(app.texts(), "已暂停")).toBe(true);
-  await app.clock.runFor(5000);
+  await app.clock!.runFor(5000);
   expect(has(app.texts(), "2 手")).toBe(true);
 
   await app.press("id:go-step-back");
@@ -269,7 +270,7 @@ test("围棋AI 观战也能暂停、回看并保存棋谱", async () => {
 
 test("残局挑战：筛选、提示、错手不污染棋盘，解出后记录进度", async () => {
   const app = await launch();
-  await app.press("id:home-tsumego");
+  await app.press("id:nav-puzzles");
   await app.waitFor("id:tsumego-screen");
   expect(has(app.texts(), "420 道")).toBe(true);
   expect(app.shows("id:tsumego-open-easy-001")).toBe(true);
@@ -281,6 +282,8 @@ test("残局挑战：筛选、提示、错手不污染棋盘，解出后记录�
 
   await app.press("id:tsumego-open-easy-001");
   await app.waitFor("id:tsumego-problem");
+  // 进入解题态后自动收起移动端底部导航栏，给棋盘更大视野
+  expect(app.shows("id:lobby-bottom-nav")).toBe(false);
   expect(has(app.texts(), "角部死活 001")).toBe(true);
 
   // 错手只给提示，不落子
@@ -312,10 +315,10 @@ test("残局挑战：筛选、提示、错手不污染棋盘，解出后记录�
 test("学棋：按段位选路线，完成小测才记录进度并可进入下一课", async () => {
   const app = await launch();
   await app.press("id:seg-game-go");
-  await app.press("id:home-learn");
+  await app.press("id:nav-learn");
   await app.waitFor("id:learn-screen");
   let texts = app.texts();
-  expect(has(texts, "四条路线")).toBe(true);
+  expect(has(texts, "四条进阶路线")).toBe(true);
   expect(has(texts, "启蒙")).toBe(true);
   expect(has(texts, "基础")).toBe(true);
   expect(has(texts, "进阶")).toBe(true);

@@ -12,7 +12,7 @@
 import { exists, mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { CHECK_VOICE } from "./data/check-voice";
-import { platform } from "nsh/device";
+import { platform } from "nsh";
 
 export const SOUND_RATE = 22050;
 

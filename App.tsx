@@ -1,20 +1,19 @@
 import {
+  Storage,
   batch,
   computed,
   effect,
+  keymap,
   mount,
+  safeArea,
   signal,
   Text,
   untracked,
   View,
   type Signal,
 } from "nsh";
-import { SafeAreaView } from "nsh/base";
-import { keymap } from "nsh/keymap";
-import { Storage } from "nsh/storage";
-import { Endgames } from "./components/Endgames";
 import { MultiGame } from "./components/MultiGame";
-import { GuideStrip, Academy } from "./components/Guide";
+import { GuideStrip } from "./components/Guide";
 import { GAMES } from "./lib/catalog";
 import { findTimeControl } from "./lib/clock";
 import type { ExtraKind } from "./lib/multigame";
@@ -22,14 +21,12 @@ import { isCheckerPlayers, type CheckerPlayers } from "./lib/race";
 import { Board } from "./components/Board";
 import { GoGame, type GoFinish } from "./components/GoGame";
 import { HelpPanel } from "./components/Help";
-import { Home } from "./components/Home";
-import { Learn } from "./components/Learn";
+import { Home, type LobbyTab } from "./components/Home";
 import { MenuPanel } from "./components/Menu";
-import { Records } from "./components/Records";
 import { ResultPanel } from "./components/Result";
 import { SoundBank } from "./components/Sound";
-import { Tsumego } from "./components/Tsumego";
-import { C, PressButton, StoneDot } from "./components/ui";
+import type { VaultTab } from "./components/Vault";
+import { C, GameHeader, PressButton, StoneDot } from "./components/ui";
 import { fallbackMove, findBestMove, type AiChoice } from "./lib/ai";
 import {
   SIZE,
@@ -67,8 +64,6 @@ import {
   type StoredRecord,
 } from "./lib/records";
 import { addStudyId, readStudy, type StudyProgress } from "./lib/study";
-import { LEARN_TRACKS } from "./lib/learn";
-import { TSUMEGO_PROBLEMS } from "./lib/tsumego";
 import { loadSounds, type SoundName } from "./lib/sound";
 
 const HUMAN: Player = 1;
@@ -87,16 +82,7 @@ const AIAI_DELAY_MS = 2000;
 /** 回放每手间隔 */
 const REPLAY_MS = 620;
 
-type Screen =
-  | "home"
-  | "game"
-  | "go"
-  | "extra"
-  | "academy"
-  | "endgames"
-  | "tsumego"
-  | "learn"
-  | "records";
+type Screen = "home" | "game" | "go" | "extra";
 
 /** 本地对局（对战 AI / 双人 / AI 观战）：菜单打开时暂停倒计时。 */
 const LOCAL_MODES: readonly Mode[] = ["pve", "pvp", "aiai"];
@@ -198,6 +184,8 @@ function App() {
   const turn = signal<Player>(1);
   const over = signal<GameResult | null>(null);
   const mode = signal<Mode>("pve");
+  /** 当前正在进行的对局模式；快捷「AI 观战」只改这里，不污染大厅保存的偏好 mode。 */
+  const sessionMode = signal<Mode>("pve");
   const level = signal<Difficulty>("normal");
   const thinking = signal(false);
   const hover = signal(-1);
@@ -232,6 +220,8 @@ function App() {
   const notice = signal<string | null>(null);
   const loaded = signal(false);
   const screen = signal<Screen>("home");
+  const lobbyTab = signal<LobbyTab>("play");
+  const vaultSub = signal<VaultTab>("records");
   const savedGame = signal<SavedGame | null>(null);
   const soundOn = signal(true);
 
@@ -290,8 +280,8 @@ function App() {
       !resultOpen() &&
       reviewAt() === null &&
       !replaying() &&
-      mode() !== "aiai" &&
-      (mode() === "pvp" || turn() === HUMAN),
+      sessionMode() !== "aiai" &&
+      (sessionMode() === "pvp" || turn() === HUMAN),
   );
 
   /** 是否该给人倒计时（AI 回合、AI 观战、终局、回看、关闭限时都不计时） */
@@ -303,8 +293,8 @@ function App() {
       !paused() &&
       !replaying() &&
       reviewAt() === null &&
-      mode() !== "aiai" &&
-      (mode() === "pvp" || turn() === HUMAN),
+      sessionMode() !== "aiai" &&
+      (sessionMode() === "pvp" || turn() === HUMAN),
   );
 
   const secondsLeft = computed(() => Math.max(0, Math.ceil(leftMs() / 1000)));
@@ -313,7 +303,7 @@ function App() {
       ? 0
       : Math.max(0, Math.min(1, leftMs() / (MOVE_SECONDS * 1000))),
   );
-  const localMode = computed(() => LOCAL_MODES.includes(mode()));
+  const localMode = computed(() => LOCAL_MODES.includes(sessionMode()));
   const lowTime = computed(() => timed() && secondsLeft() <= URGENT_SECONDS);
   /** 红色边框的闪烁相位：只影响最后几秒的进度条。 */
   const blink = signal(false);
@@ -329,26 +319,17 @@ function App() {
       if (o.kind === "draw") return "和棋";
       return o.winner === 1 ? "黑棋获胜" : "白棋获胜";
     }
-    if (mode() === "aiai") {
+    if (sessionMode() === "aiai") {
       if (paused()) return "AI 观战已暂停";
       if (thinking()) return "AI 思考中…";
       return turn() === 1 ? "黑方 AI 落子" : "白方 AI 落子";
     }
-    if (mode() === "pve") {
+    if (sessionMode() === "pve") {
       if (turn() === AI) return thinking() ? "AI 思考中…" : "AI 落子";
       return "轮到你落子";
     }
     return turn() === 1 ? "黑棋落子" : "白棋落子";
   });
-
-  const levelBreakdown = computed(() => {
-    const out: Record<string, number> = {};
-    for (const p of TSUMEGO_PROBLEMS) {
-      out[p.level] = (out[p.level] ?? 0) + 1;
-    }
-    return out;
-  });
-  const learnTotal = LEARN_TRACKS.reduce((n, t) => n + t.lessons.length, 0);
 
   /* ---------------------------- 动作 ---------------------------- */
   function flash(text: string) {
@@ -362,7 +343,7 @@ function App() {
 
   /** 结算：算分、写战绩、弹结算浮层 */
   function finish(r: GameResult, count: number) {
-    const pve = mode() === "pve";
+    const pve = sessionMode() === "pve";
     const outcome: Outcome =
       r.kind === "draw" ? "draw" : r.winner === HUMAN ? "win" : "loss";
     const start = startedAt();
@@ -405,7 +386,7 @@ function App() {
       at: Date.now(),
       outcome,
       level: level(),
-      mode: mode(),
+      mode: sessionMode(),
       game: "gomoku",
       result: title,
       moves: count,
@@ -447,7 +428,7 @@ function App() {
     playSound(
       r.kind === "draw"
         ? "draw"
-        : outcome === "loss" && mode() === "pve"
+        : outcome === "loss" && sessionMode() === "pve"
           ? "loss"
           : "win",
     );
@@ -507,11 +488,14 @@ function App() {
   }
 
   function undo() {
-    if (over() !== null || mode() === "aiai" || reviewAt() !== null) return;
+    if (over() !== null || sessionMode() === "aiai" || reviewAt() !== null)
+      return;
     const m = moves();
     if (m.length === 0) return;
     const drop =
-      mode() === "pve" && m[m.length - 1].p === AI && m.length >= 2 ? 2 : 1;
+      sessionMode() === "pve" && m[m.length - 1].p === AI && m.length >= 2
+        ? 2
+        : 1;
     const kept = m.slice(0, Math.max(0, m.length - drop));
     batch(() => {
       round.update((n) => n + 1);
@@ -527,7 +511,7 @@ function App() {
       if (kept.length === 0) startedAt.set(0);
     });
     playSound("undo");
-    flash(mode() === "pve" ? `悔棋 −${UNDO_PENALTY} 分` : "已悔棋");
+    flash(sessionMode() === "pve" ? `悔棋 −${UNDO_PENALTY} 分` : "已悔棋");
   }
 
   /** 超时：替玩家落一手（就近的弱手），并计入超时扣分 */
@@ -552,7 +536,7 @@ function App() {
     playSound("timeout");
     timeouts.update((n) => n + 1);
     flash(
-      mode() === "pve"
+      sessionMode() === "pve"
         ? `超时 · 已替你落子 −${TIMEOUT_PENALTY} 分`
         : "超时 · 已替你落子",
     );
@@ -560,9 +544,10 @@ function App() {
   }
 
   function switchMode(next: Mode) {
-    if (mode() === next) return;
+    if (sessionMode() === next && mode() === next) return;
     batch(() => {
       mode.set(next);
+      sessionMode.set(next);
       reset();
     });
   }
@@ -640,10 +625,10 @@ function App() {
     return {
       kind: "gomoku",
       moves: m,
-      mode: mode(),
+      mode: sessionMode(),
       level: level(),
       limitOn: limitOn(),
-      // 剩余时间每 100ms 变一次；不订阅它，否则存档会跟着倒计时狂写
+      // 剩余时间每秒变化；不订阅它，否则存档会跟着倒计时频繁写入
       leftMs: untracked(() => leftMs()),
       undos: undos(),
       timeouts: timeouts(),
@@ -667,7 +652,7 @@ function App() {
   }
 
   function writeGame(): Promise<void> {
-    if (mode() === "aiai") return Promise.resolve();
+    if (sessionMode() === "aiai") return Promise.resolve();
     const game = gameSnapshot();
     savedGame.set(game);
     return game
@@ -676,13 +661,14 @@ function App() {
   }
 
   function writeGoGame(): Promise<void> {
+    if (sessionMode() === "aiai") return Promise.resolve();
     const game = savedGame();
     return game
       ? Storage.setItem(GAME_KEY, JSON.stringify(game))
       : Storage.removeItem(GAME_KEY);
   }
 
-  /** 继续存档：棋盘、设置、悔棋/超时和剩余时间一起恢复。 */
+  /** 继续存档：棋盘、设置、悔棋/超时和剩余时间一起恢复，不覆盖大厅默认模式偏好。 */
   function continueGame() {
     const game = savedGame();
     if (!game) return;
@@ -691,7 +677,7 @@ function App() {
       batch(() => {
         kind.set(game.kind);
         goInitial.set(game);
-        mode.set(game.mode);
+        sessionMode.set(game.mode);
         level.set(game.level);
         limitOn.set(game.limitOn);
         if (game.kind === "checkers")
@@ -706,7 +692,7 @@ function App() {
         kind.set("go");
         goSize.set(game.goSize ?? DEFAULT_GO_SIZE);
         goInitial.set(game);
-        mode.set(game.mode);
+        sessionMode.set(game.mode);
         level.set(game.level);
         limitOn.set(game.limitOn);
         menu.set(false);
@@ -731,7 +717,7 @@ function App() {
       moves.set(game.moves);
       turn.set(savedTurn(game) as Player);
       over.set(null);
-      mode.set(game.mode);
+      sessionMode.set(game.mode);
       level.set(game.level);
       limitOn.set(game.limitOn);
       undos.set(game.undos);
@@ -751,12 +737,13 @@ function App() {
     });
   }
 
-  /** 从主页的开局设置开始新对局，同时放弃旧的「继续游戏」存档。 */
-  function startNewGame() {
+  /** 启动指定模式的对局；仅非观战模式才会清除旧存档。 */
+  function launchMatch(matchMode: Mode) {
     pausedLeft = 0;
     const next = kind();
     batch(() => {
-      if (mode() !== "aiai") savedGame.set(null);
+      sessionMode.set(matchMode);
+      if (matchMode !== "aiai") savedGame.set(null);
       goInitial.set(null);
       menu.set(false);
       helpOpen.set(false);
@@ -771,12 +758,17 @@ function App() {
         reset();
       }
     });
-    if (mode() !== "aiai") Storage.removeItem(GAME_KEY).catch(() => {});
+    if (matchMode !== "aiai") Storage.removeItem(GAME_KEY).catch(() => {});
   }
 
+  /** 从主页的开局设置开始新对局，同时放弃旧的「继续游戏」存档。 */
+  function startNewGame() {
+    launchMatch(mode());
+  }
+
+  /** 快捷进入 AI 观战：不修改大厅保存的 mode 偏好，也不覆盖玩家存档。 */
   function startAiai() {
-    mode.set("aiai");
-    startNewGame();
+    launchMatch("aiai");
   }
 
   /** 保存并回到主页；棋盘状态留在内存里，点继续再恢复。 */
@@ -816,7 +808,7 @@ function App() {
     addRecord(
       {
         game: "gomoku",
-        mode: mode(),
+        mode: sessionMode(),
         level: level(),
         moves: moves(),
         result: over() ? statusText() : undefined,
@@ -843,7 +835,7 @@ function App() {
   }
 
   function handleGoSnapshot(game: SavedGame | null) {
-    if (mode() === "aiai") return;
+    if (sessionMode() === "aiai") return;
     savedGame.set(game);
     if (!loaded()) return;
     if (game) {
@@ -854,7 +846,8 @@ function App() {
   }
 
   function handleGoFinish(finishInfo: GoFinish, gameKind: GameKind = "go") {
-    const pve = mode() === "pve";
+    const activeMode = sessionMode();
+    const pve = activeMode === "pve";
     const outcome = finishInfo.outcome;
     const prev = progress();
     const streak = pve
@@ -880,7 +873,7 @@ function App() {
       at: Date.now(),
       outcome,
       level: level(),
-      mode: mode(),
+      mode: activeMode,
       game: gameKind,
       goSize: gameKind === "go" ? goSize() : undefined,
       result: finishInfo.result,
@@ -899,10 +892,10 @@ function App() {
         draw: prev.draw + (outcome === "draw" ? 1 : 0),
         history: [record, ...prev.history].slice(0, HISTORY_LIMIT),
       });
-      if (mode() !== "aiai") savedGame.set(null);
+      if (activeMode !== "aiai") savedGame.set(null);
       paused.set(false);
     });
-    if (mode() !== "aiai") Storage.removeItem(GAME_KEY).catch(() => {});
+    if (activeMode !== "aiai") Storage.removeItem(GAME_KEY).catch(() => {});
   }
 
   /** 退出前先把设置与当前对局写进 storage，再请求宿主关闭界面。 */
@@ -1042,7 +1035,7 @@ function App() {
 
   // 写对局存档：每次落子 / 悔棋 / 改设置后写一次；结束或重开时删掉
   effect(() => {
-    if (!loaded() || screen() !== "game" || mode() === "aiai") return;
+    if (!loaded() || screen() !== "game" || sessionMode() === "aiai") return;
     const game = gameSnapshot();
     savedGame.set(game);
     if (!game) {
@@ -1057,7 +1050,7 @@ function App() {
     if (
       !loaded() ||
       screen() !== "game" ||
-      mode() === "aiai" ||
+      sessionMode() === "aiai" ||
       moves().length === 0 ||
       over() !== null
     ) {
@@ -1144,26 +1137,43 @@ function App() {
     deadline = Date.now() + start;
     leftMs.set(start);
 
-    const timer = setInterval(() => {
+    let timer: number | undefined;
+    const schedule = () => {
       const left = deadline - Date.now();
-      if (left > 0) {
-        leftMs.set(left);
+      if (left <= 0) {
+        leftMs.set(0);
+        if (untracked(() => round()) !== r) return;
+        if (untracked(() => over()) !== null) return;
+        if (!untracked(() => timed())) return;
+        timeoutMove();
         return;
       }
-      clearInterval(timer);
-      leftMs.set(0);
-      if (untracked(() => round()) !== r) return;
-      if (untracked(() => over()) !== null) return;
-      if (!untracked(() => timed())) return;
-      timeoutMove();
-    }, 100);
-    return () => clearInterval(timer);
+      const nextSecMs = Math.floor((left - 1) / 1000) * 1000;
+      const wait = Math.max(50, Math.min(1000, left - nextSecMs));
+      timer = setTimeout(() => {
+        const rem = deadline - Date.now();
+        if (rem > 0) {
+          leftMs.set(rem);
+          schedule();
+          return;
+        }
+        leftMs.set(0);
+        if (untracked(() => round()) !== r) return;
+        if (untracked(() => over()) !== null) return;
+        if (!untracked(() => timed())) return;
+        timeoutMove();
+      }, wait);
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
   });
 
   // AI 落子：对战 AI模式执白；AI 观战双方都由 AI 走，约 2 秒一手。
   effect(() => {
     const r = round();
-    const m = mode();
+    const m = sessionMode();
     const t = turn();
     const o = over();
     const lv = level();
@@ -1192,7 +1202,7 @@ function App() {
     }
 
     thinking.set(true);
-    const delay = m === "aiai" ? AIAI_DELAY_MS : 110;
+    const delay = m === "aiai" ? AIAI_DELAY_MS : 80;
     const timer = setTimeout(() => {
       if (untracked(() => round()) !== r) return;
       if (untracked(() => over()) !== null) return;
@@ -1295,13 +1305,30 @@ function App() {
 
   /* ---------------------------- 界面 ---------------------------- */
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: C.bg }}>
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: C.bg,
+        paddingTop: safeArea().top,
+        paddingBottom: safeArea().bottom,
+        paddingLeft: safeArea().left,
+        paddingRight: safeArea().right,
+      }}
+    >
       <View
         style={{ flex: 1, alignItems: "center", backgroundColor: C.bg }}
         onTouchStartCapture={() => soundPrime.update((n) => n + 1)}
       >
         <If when={screen() === "home"}>
           <Home
+            tab={lobbyTab()}
+            vaultSub={vaultSub()}
+            onTab={(t, sub) => {
+              batch(() => {
+                lobbyTab.set(t);
+                if (sub) vaultSub.set(sub);
+              });
+            }}
             saved={savedGame()}
             kind={kind()}
             goSize={goSize()}
@@ -1310,18 +1337,18 @@ function App() {
             onTimeControl={(id) => timeControl.set(id)}
             score={progress().score}
             best={progress().best}
+            streak={progress().streak}
             win={progress().win}
             loss={progress().loss}
             draw={progress().draw}
+            history={progress().history}
+            records={records()}
+            solvedPuzzles={study().tsumego}
+            completedLessons={study().lessons}
             mode={mode()}
             level={level()}
             limitOn={limitOn()}
             soundOn={soundOn()}
-            recordCount={records().length}
-            learnDone={study().lessons.length}
-            learnTotal={learnTotal}
-            tsumegoDone={study().tsumego.length}
-            tsumegoTotal={TSUMEGO_PROBLEMS.length}
             onContinue={continueGame}
             onNewGame={startNewGame}
             onAiai={startAiai}
@@ -1334,15 +1361,11 @@ function App() {
             onSound={toggleSound}
             onHelp={() => helpOpen.set(true)}
             onExit={exitGame}
-            onTsumego={() =>
-              screen.set(
-                kind() === "chess" || kind() === "xiangqi"
-                  ? "endgames"
-                  : "tsumego",
-              )
-            }
-            onLearn={() => screen.set(kind() === "go" ? "learn" : "academy")}
-            onRecords={() => screen.set("records")}
+            onSolvedPuzzle={solveTsumego}
+            onCompleteLesson={completeLesson}
+            onDeleteRecord={deleteRecord}
+            onClearHistory={clearHistory}
+            playSound={playSound}
           />
         </If>
 
@@ -1355,50 +1378,26 @@ function App() {
               paddingHorizontal: 14,
             }}
           >
-            <GuideStrip kind="gomoku" />
-            {/* 标题栏 */}
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "flex-end",
-                justifyContent: "space-between",
-                paddingTop: 12,
-              }}
-            >
-              <View>
-                <Text
-                  style={{
-                    fontSize: 25,
-                    fontWeight: "700",
-                    color: C.ink,
-                    letterSpacing: 2,
-                  }}
-                >
-                  五子棋
-                </Text>
-                <Text
-                  style={{
-                    fontSize: 10,
-                    fontWeight: "600",
-                    color: C.muted,
-                    letterSpacing: 2.2,
-                    marginTop: 3,
-                  }}
-                >
-                  {mode() === "pve"
-                    ? `对战 AI · ${LEVEL_NAME[level()]}`
-                    : mode() === "aiai"
-                      ? `AI 观战 · ${LEVEL_NAME[level()]}`
-                      : "本地双人"}{" "}
-                  · 15 × 15
-                </Text>
-              </View>
-              <PressButton
-                label="菜单"
-                testID="open-menu"
-                onPress={() => menu.set(true)}
-              />
-            </View>
+            {/* 统一顶部栏 */}
+            <GameHeader
+              kind="gomoku"
+              subtitle={`${
+                sessionMode() === "pve"
+                  ? `对战 AI · ${LEVEL_NAME[level()]}`
+                  : sessionMode() === "aiai"
+                    ? `AI 观战 · ${LEVEL_NAME[level()]}`
+                    : "本地双人"
+              } · 15 × 15`}
+              onBack={goHome}
+              onHelp={() => helpOpen.set(true)}
+              onMenu={() => menu.set(true)}
+              backTestID="game-back"
+              helpTestID="game-help"
+              menuTestID="open-menu"
+              compact
+            />
+
+            <GuideStrip kind="gomoku" defaultOpen={false} compact />
 
             {/* 状态条 */}
             <View
@@ -1407,8 +1406,8 @@ function App() {
                 alignItems: "center",
                 justifyContent: "space-between",
                 height: 22,
-                marginTop: 12,
-                marginBottom: 6,
+                marginTop: 6,
+                marginBottom: 4,
               }}
             >
               <View
@@ -1421,7 +1420,7 @@ function App() {
                 />
                 <Text
                   style={{
-                    fontSize: 14.5,
+                    fontSize: 14,
                     lineHeight: 20,
                     fontWeight: "600",
                     color: C.ink,
@@ -1443,7 +1442,7 @@ function App() {
             </View>
 
             {/* 倒计时 */}
-            <If when={limitOn() && mode() !== "aiai"}>
+            <If when={limitOn() && sessionMode() !== "aiai"}>
               <View
                 style={{
                   flexDirection: "row",
@@ -1531,9 +1530,9 @@ function App() {
                 justifyContent: "center",
                 paddingVertical: 6,
               }}
-              onLayout={(bounds) => {
-                const w = bounds.size.width;
-                const h = bounds.size.height;
+              onLayout={(e) => {
+                const w = e.bounds.size.width;
+                const h = e.bounds.size.height;
                 const s = Math.max(0, Math.floor(Math.min(w, h, 620)));
                 if (s !== boardSize()) boardSize.set(s);
               }}
@@ -1557,7 +1556,6 @@ function App() {
 
                   {/* 轻提示：悔棋 / 超时 / 换难度 */}
                   <View
-                    pointerEvents="none"
                     style={{
                       position: "absolute",
                       top: 10,
@@ -1568,6 +1566,7 @@ function App() {
                       transform: [{ translateY: notice() === null ? -6 : 0 }],
                       transitionProperty: "transform, opacity",
                       transitionDuration: 220,
+                      pointerEvents: "none",
                     }}
                   >
                     <View
@@ -1596,7 +1595,7 @@ function App() {
 
             {/* 底部操作 */}
             <If
-              when={mode() === "aiai"}
+              when={sessionMode() === "aiai"}
               else={
                 <View
                   style={{
@@ -1685,43 +1684,35 @@ function App() {
           <MultiGame
             kind={kind() as ExtraKind}
             initial={goInitial()}
-            mode={mode()}
+            mode={sessionMode()}
             level={level()}
             limitOn={limitOn()}
             timeControl={timeControl()}
             checkerPlayers={checkerPlayers()}
+            soundOn={soundOn()}
             helpOpen={helpOpen()}
+            score={progress().score}
+            best={progress().best}
+            win={progress().win}
+            loss={progress().loss}
+            draw={progress().draw}
+            onLevel={(l) => level.set(l)}
+            onSound={toggleSound}
             onSnapshot={handleGoSnapshot}
             onFinish={(f) => handleGoFinish(f, kind())}
             onRecord={(r) => addRecord(r, true)}
             playSound={playSound}
             onHome={goHome}
             onHelp={() => helpOpen.set(true)}
+            onExit={exitGame}
           />
         </If>
-        <If when={screen() === "endgames"}>
-          <Endgames
-            playSound={playSound}
-            initial={kind() === "xiangqi" ? "xiangqi" : "chess"}
-            solved={study().tsumego}
-            onSolved={solveTsumego}
-            onBack={() => screen.set("home")}
-          />
-        </If>
-        <If when={screen() === "academy"}>
-          <Academy
-            initial={kind()}
-            completed={study().lessons}
-            onComplete={completeLesson}
-            onBack={() => screen.set("home")}
-            onGoLearn={() => screen.set("learn")}
-          />
-        </If>
+
         <If when={screen() === "go"}>
           <GoGame
             initial={goInitial()}
             timeControl={timeControl()}
-            mode={mode()}
+            mode={sessionMode()}
             level={level()}
             limitOn={limitOn()}
             goSize={goSize()}
@@ -1729,48 +1720,24 @@ function App() {
             helpOpen={helpOpen()}
             score={progress().score}
             best={progress().best}
-            streak={progress().streak}
             win={progress().win}
             loss={progress().loss}
             draw={progress().draw}
-            history={progress().history}
             onSnapshot={handleGoSnapshot}
             onFinish={handleGoFinish}
             onRecord={(record) => addRecord(record, true)}
             onHome={goHome}
             onExit={exitGame}
             onHelp={() => helpOpen.set(true)}
-            onClear={clearHistory}
             onSound={toggleSound}
-            onMode={(m) => mode.set(m)}
+            onMode={(m) => {
+              mode.set(m);
+              sessionMode.set(m);
+            }}
             onLevel={(l) => level.set(l)}
             onLimit={(on) => limitOn.set(on)}
             onGoSize={(s) => goSize.set(s)}
             playSound={playSound}
-          />
-        </If>
-
-        <If when={screen() === "tsumego"}>
-          <Tsumego
-            solved={study().tsumego}
-            onSolved={solveTsumego}
-            onBack={() => screen.set("home")}
-          />
-        </If>
-
-        <If when={screen() === "learn"}>
-          <Learn
-            completed={study().lessons}
-            onComplete={completeLesson}
-            onBack={() => screen.set("home")}
-          />
-        </If>
-
-        <If when={screen() === "records"}>
-          <Records
-            records={records()}
-            onDelete={deleteRecord}
-            onBack={() => screen.set("home")}
           />
         </If>
       </View>
@@ -1789,35 +1756,29 @@ function App() {
           kind="gomoku"
           score={progress().score}
           best={progress().best}
-          streak={progress().streak}
           win={progress().win}
           loss={progress().loss}
           draw={progress().draw}
-          history={progress().history}
-          mode={mode()}
+          mode={sessionMode()}
           level={level()}
           limitOn={limitOn()}
           soundOn={soundOn()}
-          moveCount={moves().length}
-          paused={paused()}
-          reviewAt={reviewAt()}
           canSaveRecord={moves().length > 0}
           onMode={switchMode}
           onLevel={switchLevel}
           onLimit={switchLimit}
           onSound={toggleSound}
+          onRestart={() => {
+            menu.set(false);
+            reset();
+          }}
           onHome={goHome}
           onHelp={() => {
             helpOpen.set(true);
           }}
           onExit={exitGame}
-          onClear={clearHistory}
           onClose={() => menu.set(false)}
           onSaveRecord={() => saveGomokuRecord()}
-          onTogglePause={togglePause}
-          onStepBack={stepBack}
-          onStepForward={stepForward}
-          onReplay={startReplay}
         />
       </If>
 
@@ -1827,7 +1788,7 @@ function App() {
           outcome={settle()!.outcome}
           title={settle()!.title}
           scored={settle()!.scored}
-          mode={mode()}
+          mode={sessionMode()}
           level={level()}
           moves={settle()!.moves}
           seconds={settle()!.seconds}
@@ -1845,7 +1806,7 @@ function App() {
       <If when={helpOpen()}>
         <HelpPanel kind={kind()} onClose={() => helpOpen.set(false)} />
       </If>
-    </SafeAreaView>
+    </View>
   );
 }
 

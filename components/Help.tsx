@@ -1,8 +1,7 @@
 import { GAMES, gameName } from "../lib/catalog";
 import { GUIDES } from "../lib/guides";
 import { TIME_CONTROLS, describeTimeControl } from "../lib/clock";
-import { Scroll, Text, View, computed, signal, type JSX } from "nsh";
-import { windowSize } from "nsh/device";
+import { Scroll, Text, View, computed, signal, windowSize, type JSX } from "nsh";
 import { Board, type BoardMark } from "./Board";
 import { C, PressButton } from "./ui";
 import { goStars, type GoSize } from "../lib/go";
@@ -489,7 +488,9 @@ function GoHelp() {
  * 打开期间由 App 暂停倒计时与 AI，关闭后回到原来的界面。
  */
 export function HelpPanel(props: { kind?: GameKind; onClose: () => void }) {
-  const maxHeight = Math.max(300, Math.min(660, windowSize().height - 48));
+  const maxHeight = computed(() =>
+    Math.max(300, Math.min(660, windowSize().height - 48)),
+  );
   const active = signal<GameKind>(props.kind ?? "gomoku");
   const go = computed(() => active() === "go");
 
@@ -504,6 +505,7 @@ export function HelpPanel(props: { kind?: GameKind; onClose: () => void }) {
         alignItems: "center",
         justifyContent: "center",
         padding: 14,
+        zIndex: 30,
       }}
     >
       <View
@@ -523,7 +525,7 @@ export function HelpPanel(props: { kind?: GameKind; onClose: () => void }) {
         style={{
           width: "100%",
           maxWidth: 450,
-          height: maxHeight,
+          height: maxHeight(),
           backgroundColor: C.panel,
           borderRadius: 22,
           borderWidth: 1,
@@ -535,40 +537,66 @@ export function HelpPanel(props: { kind?: GameKind; onClose: () => void }) {
         <View
           testID="help-header"
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            paddingHorizontal: 18,
-            paddingTop: 16,
-            paddingBottom: 13,
+            paddingHorizontal: 16,
+            paddingTop: 14,
+            paddingBottom: 10,
             backgroundColor: C.panel,
             borderBottomWidth: 1,
             borderBottomColor: C.line,
+            gap: 10,
             zIndex: 1,
           }}
         >
-          <View>
-            <Text style={{ fontSize: 20, fontWeight: "700", color: C.ink }}>
-              帮助与规则
-            </Text>
-            <Text
-              style={{
-                fontSize: 9.5,
-                fontWeight: "600",
-                color: C.muted,
-                letterSpacing: 2,
-                marginTop: 2,
-              }}
-            >
-              {gameName(active()) + " · 规则与教学"}
-            </Text>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <View>
+              <Text style={{ fontSize: 19, fontWeight: "700", color: C.ink }}>
+                帮助与规则
+              </Text>
+              <Text
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: "600",
+                  color: C.muted,
+                  letterSpacing: 1.8,
+                  marginTop: 2,
+                }}
+              >
+                {gameName(active()) + " · 规则与教学"}
+              </Text>
+            </View>
+            <PressButton
+              label="关闭"
+              testID="help-close"
+              size="small"
+              onPress={props.onClose}
+            />
           </View>
-          <PressButton
-            label="关闭"
-            testID="help-close"
-            onPress={props.onClose}
-          />
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 5,
+            }}
+          >
+            <Each of={GAMES}>
+              {(g) => (
+                <PressButton
+                  label={g().name}
+                  testID={`help-tab-${g().kind}`}
+                  size="small"
+                  tone={active() === g().kind ? "primary" : "subtle"}
+                  onPress={() => active.set(g().kind)}
+                />
+              )}
+            </Each>
+          </View>
         </View>
 
         <Scroll
@@ -580,27 +608,8 @@ export function HelpPanel(props: { kind?: GameKind; onClose: () => void }) {
             paddingBottom: 20,
           }}
         >
-          <View
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              gap: 6,
-              marginTop: 12,
-            }}
-          >
-            <Each of={GAMES}>
-              {(g) => (
-                <PressButton
-                  label={g().name}
-                  testID={`help-tab-${g().kind}`}
-                  tone={active() === g().kind ? "primary" : "default"}
-                  onPress={() => active.set(g().kind)}
-                />
-              )}
-            </Each>
-          </View>
           <Text
-            style={{ color: C.ink, fontSize: 14, lineHeight: 22, marginTop: 14 }}
+            style={{ color: C.ink, fontSize: 13.5, lineHeight: 22 }}
           >
             {GUIDES[active()].intro}
           </Text>

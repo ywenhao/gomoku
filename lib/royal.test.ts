@@ -10,6 +10,7 @@ import {
   drawClaim,
   timeoutRoyal,
   parseSquare,
+  royalAi,
 } from "./royal";
 const move = (s: ReturnType<typeof createRoyal>, uci: string) =>
   playRoyal(s, parseUci(s, uci)!)!;
@@ -126,4 +127,39 @@ test("拒绝非法吃过路兵、易位权、分数坐标与九宫外将帅", ()
   expect(fromFen("chess", "k7/8/8/3pP3/8/8/8/4K3 w - d4 0 1")).toBe(null);
   expect(fromFen("chess", "k7/8/8/8/8/8/8/4K3 w K - 0 1")).toBe(null);
   expect(fromFen("xiangqi", "k8/9/9/9/4p4/9/9/9/9/4K4 w - - 0 1")).toBe(null);
+});
+
+test("国际象棋与中国象棋 AI 能找出一步将杀并在高难度快速响应", () => {
+  // 国际象棋白方一步底线将杀（Ra8#）
+  const chessMate = fromFen("chess", "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")!;
+  const cm = royalAi(chessMate, "hard")!;
+  expect(cm !== null).toBe(true);
+  expect(playRoyal(chessMate, cm)!.result?.winner).toBe(1);
+
+  // 中国象棋红方一步重炮/底车杀
+  const xqMate = fromFen(
+    "xiangqi",
+    "3ak4/4a4/9/9/9/9/9/9/3R5/4K4 w - - 0 1",
+  )!;
+  const xm = royalAi(xqMate, "hard")!;
+  expect(xm !== null).toBe(true);
+  expect(playRoyal(xqMate, xm)!.result?.winner).toBe(1);
+
+  // 中盘高难度响应速度：国象与中国象棋 hell 档均控制在预算内
+  const chessMid = fromFen(
+    "chess",
+    "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7",
+  )!;
+  const tChess = Date.now();
+  const cMove = royalAi(chessMid, "hell")!;
+  expect(cMove !== null).toBe(true);
+  expect(playRoyal(chessMid, cMove)).not.toBe(null);
+  expect(Date.now() - tChess < 500).toBe(true);
+
+  const xqStart = createRoyal("xiangqi");
+  const tXq = Date.now();
+  const xMove = royalAi(xqStart, "hell")!;
+  expect(xMove !== null).toBe(true);
+  expect(playRoyal(xqStart, xMove)).not.toBe(null);
+  expect(Date.now() - tXq < 500).toBe(true);
 });

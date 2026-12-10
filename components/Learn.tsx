@@ -591,6 +591,8 @@ export function Learn(props: {
   completed: readonly string[];
   onComplete: (id: string) => void;
   onBack: () => void;
+  embedded?: boolean;
+  onActiveChange?: (reading: boolean) => void;
 }) {
   const trackId = signal<LearnTrackId>("beginner");
   const openIndex = signal<number | null>(null);
@@ -598,6 +600,12 @@ export function Learn(props: {
   const lesson = computed(() => {
     const at = openIndex();
     return at === null ? null : (track().lessons[at] ?? null);
+  });
+
+  effect(() => {
+    const reading = openIndex() !== null;
+    props.onActiveChange?.(reading);
+    return () => props.onActiveChange?.(false);
   });
 
   function done(trackItem: LearnTrack): number {
@@ -628,28 +636,30 @@ export function Learn(props: {
           paddingBottom: 26,
         }}
       >
-        <View style={{ width: "100%", maxWidth: 560 }}>
-          <Header
-            title="学棋"
-            sub={`围棋新手引导 · 四条路线 · ${LEARN_TRACKS.reduce(
-              (n, t) => n + t.lessons.length,
-              0,
-            )} 课 · 已学 ${props.completed.length} 课`}
-            back="返回"
-            testID="learn-back"
-            onBack={props.onBack}
-          />
+        <View style={{ width: "100%", maxWidth: 620 }}>
+          <If when={!props.embedded}>
+            <Header
+              title="学棋"
+              sub={`围棋新手引导 · 四条路线 · ${LEARN_TRACKS.reduce(
+                (n, t) => n + t.lessons.length,
+                0,
+              )} 课 · 已学 ${props.completed.length} 课`}
+              back="返回"
+              testID="learn-back"
+              onBack={props.onBack}
+            />
+          </If>
 
           <Text
             style={{
               fontSize: 12,
               lineHeight: 19,
               color: C.muted,
-              marginTop: 12,
+              marginTop: props.embedded ? 8 : 12,
               marginBottom: 10,
             }}
           >
-            按段位选一条路线：从棋盘和气开始，逐步学到做活、手筋、定式、官子和复盘。
+            围棋四条进阶路线（21 课）：从棋盘和气开始，逐步学到做活、手筋、定式、官子和复盘。
             每课都有图解、要点和一道小测，完成小测才记为学会。
           </Text>
 

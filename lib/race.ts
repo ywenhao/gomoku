@@ -234,44 +234,120 @@ export function createCheckers(players: CheckerPlayers = 2): CheckerState {
   });
   return { board, players, turn: 1, result: null, ply: 0 };
 }
+/** 预计算 121 孔的六方向相邻与跳跃表 + 6 营地位图，避免热循环字符串拼接与 Map 查找。 */
+const CHECKER_ADJ: Int16Array[] = holes.map((h) => {
+  const list: number[] = [];
+  for (const [dq, dr] of DIRS) {
+    const j = index.get(key(h.q + dq, h.r + dr));
+    if (j !== undefined) list.push(j);
+  }
+  return Int16Array.from(list);
+});
+
+/** 每孔最多 6 组 [mid, dest] 扁平存进 Int16Array。 */
+const CHECKER_JUMP: Int16Array[] = holes.map((h) => {
+  const list: number[] = [];
+  for (const [dq, dr] of DIRS) {
+    const mid = index.get(key(h.q + dq, h.r + dr));
+    const dest = index.get(key(h.q + 2 * dq, h.r + 2 * dr));
+    if (mid !== undefined && dest !== undefined) {
+      list.push(mid, dest);
+    }
+  }
+  return Int16Array.from(list);
+});
+
+const CAMP_MASK: Uint8Array[] = camps.map((arm) => {
+  const mask = new Uint8Array(121);
+  for (const i of arm) mask[i] = 1;
+  return mask;
+});
+
+const CAMP_CENTER: readonly [number, number][] = camps.map((arm) =>
+  arm.reduce<[number, number]>(
+    (sum, i) => [sum[0] + holes[i].q / arm.length, sum[1] + holes[i].r / arm.length],
+    [0, 0],
+  ),
+);
+
+const HOLE_CAMP_DIST: Float32Array[] = CAMP_CENTER.map(([cq, cr]) => {
+  const arr = new Float32Array(121);
+  for (let i = 0; i < 121; i++) {
+    const dq = holes[i].q - cq;
+    const dr = holes[i].r - cr;
+    arr[i] = Math.max(Math.abs(dq), Math.abs(dr), Math.abs(dq + dr));
+  }
+  return arr;
+});
+
+const BFS_SEEN = new Uint32Array(121);
+const BFS_FOUND = new Uint32Array(121);
+const BFS_QUEUE = new Int16Array(121);
+let bfsMark = 0;
+
+function nextBfsMark(): number {
+  bfsMark = (bfsMark + 1) >>> 0;
+  if (bfsMark === 0) {
+    BFS_SEEN.fill(0);
+    BFS_FOUND.fill(0);
+    bfsMark = 1;
+  }
+  return bfsMark;
+}
+
 export function checkerMoves(s: CheckerState, from: number): number[] {
   if (s.result || s.board[from] !== s.turn || !holes[from]) return [];
-  const found = new Set<number>(),
-    seen = new Set([from]),
-    queue = [from];
-  const occupied = (i: number) => i !== from && s.board[i] !== 0;
-  const startCamp = checkerCampIndices(s.players)[s.turn - 1];
-  const target = camps[oppositeCheckerCamp(startCamp)];
-  for (const [dq, dr] of DIRS) {
-    const i = index.get(key(holes[from].q + dq, holes[from].r + dr));
-    if (i !== undefined && !occupied(i)) found.add(i);
+  const b = s.board;
+  const targetCamp = oppositeCheckerCamp(
+    checkerCampIndices(s.players)[s.turn - 1],
+  );
+  const inTarget = CAMP_MASK[targetCamp];
+  const fromInTarget = inTarget[from] === 1;
+  const mark = nextBfsMark();
+  const out: number[] = [];
+
+  // 单步移动
+  const adj = CHECKER_ADJ[from];
+  for (let k = 0; k < adj.length; k++) {
+    const j = adj[k];
+    if (b[j] === 0 && (!fromInTarget || inTarget[j] === 1)) {
+      BFS_FOUND[j] = mark;
+      out.push(j);
+    }
   }
-  for (let at = 0; at < queue.length; at++) {
-    const h = holes[queue[at]];
-    for (const [dq, dr] of DIRS) {
-      const mid = index.get(key(h.q + dq, h.r + dr)),
-        dest = index.get(key(h.q + 2 * dq, h.r + 2 * dr));
+
+  // 短跳 / 连跳 BFS
+  let head = 0;
+  let tail = 0;
+  BFS_SEEN[from] = mark;
+  BFS_QUEUE[tail++] = from;
+
+  while (head < tail) {
+    const cur = BFS_QUEUE[head++];
+    const curInTarget = inTarget[cur] === 1;
+    const jumps = CHECKER_JUMP[cur];
+    for (let k = 0; k < jumps.length; k += 2) {
+      const mid = jumps[k];
+      const dest = jumps[k + 1];
+      if (curInTarget && inTarget[dest] === 0) continue;
       if (
-        dest !== undefined &&
-        target.includes(queue[at]) &&
-        !target.includes(dest)
-      )
-        continue;
-      if (
-        mid !== undefined &&
-        dest !== undefined &&
-        occupied(mid) &&
-        !occupied(dest) &&
-        !seen.has(dest)
+        mid !== from &&
+        b[mid] !== 0 &&
+        (dest === from || b[dest] === 0) &&
+        BFS_SEEN[dest] !== mark
       ) {
-        seen.add(dest);
-        found.add(dest);
-        queue.push(dest);
+        BFS_SEEN[dest] = mark;
+        if (dest !== from) {
+          BFS_QUEUE[tail++] = dest;
+          if (BFS_FOUND[dest] !== mark && (!fromInTarget || inTarget[dest] === 1)) {
+            BFS_FOUND[dest] = mark;
+            out.push(dest);
+          }
+        }
       }
     }
   }
-  // Once in the target camp a piece may rearrange there, but cannot leave it.
-  return [...found].filter((i) => !target.includes(from) || target.includes(i));
+  return out;
 }
 export function moveCheckers(
   s: CheckerState,
@@ -302,35 +378,61 @@ export function checkersAi(
   s: CheckerState,
   level: Difficulty,
 ): { from: number; to: number } | null {
-  const all: { from: number; to: number; score: number }[] = [];
-  const target = camps[
-    oppositeCheckerCamp(checkerCampIndices(s.players)[s.turn - 1])
-  ];
-  const center = target.reduce(
-    (sum, i) => [
-      sum[0] + holes[i].q / target.length,
-      sum[1] + holes[i].r / target.length,
-    ],
-    [0, 0],
+  const targetCamp = oppositeCheckerCamp(
+    checkerCampIndices(s.players)[s.turn - 1],
   );
-  const distance = (i: number) => {
-    const dq = holes[i].q - center[0],
-      dr = holes[i].r - center[1];
-    return Math.max(Math.abs(dq), Math.abs(dr), Math.abs(dq + dr));
-  };
-  for (let from = 0; from < 121; from++)
-    if (s.board[from] === s.turn)
-      for (const to of checkerMoves(s, from)) {
-        all.push({
-          from,
-          to,
-          score:
-            (distance(from) - distance(to)) * 10 +
-            (target.includes(to) ? 4 : 0),
-        });
-      }
+  const inTarget = CAMP_MASK[targetCamp];
+  const dist = HOLE_CAMP_DIST[targetCamp];
+  const all: { from: number; to: number; score: number }[] = [];
+
+  for (let from = 0; from < 121; from++) {
+    if (s.board[from] !== s.turn) continue;
+    const df = dist[from];
+    const moves = checkerMoves(s, from);
+    for (let k = 0; k < moves.length; k++) {
+      const to = moves[k];
+      const gain = (df - dist[to]) * 10;
+      // 困难与地狱档会优先拉起落后的子并更早占领对营深处，减少收官拖尾
+      const straggler = level === "hard" || level === "hell" ? df * 0.45 : 0;
+      const enterBonus = inTarget[to] && !inTarget[from] ? 6 : inTarget[to] ? 3 : 0;
+      all.push({ from, to, score: gain + straggler + enterBonus });
+    }
+  }
   if (!all.length) return null;
-  return level === "easy"
-    ? all[Math.floor(Math.random() * all.length)]
-    : all.sort((a, b) => b.score - a.score)[0];
+  if (level === "easy") return all[Math.floor(Math.random() * all.length)];
+
+  all.sort((a, b) => b.score - a.score);
+  if (level !== "hell" || all.length === 1) return all[0];
+
+  // 地狱档：对前 8 个候选做一次快速的搭桥前瞻（看下一步能否跳得更远，耗时 < 10ms）
+  const topN = Math.min(8, all.length);
+  const workBoard = s.board.slice();
+  const fake: CheckerState = { ...s, board: workBoard };
+  let best = all[0];
+  let bestVal = -Infinity;
+
+  for (let i = 0; i < topN; i++) {
+    const m = all[i];
+    workBoard[m.from] = 0;
+    workBoard[m.to] = s.turn;
+    let followBest = 0;
+    for (let p = 0; p < 121; p++) {
+      if (workBoard[p] !== s.turn) continue;
+      const dp = dist[p];
+      const nexts = checkerMoves(fake, p);
+      for (let k = 0; k < nexts.length; k++) {
+        const g = (dp - dist[nexts[k]]) * 10;
+        if (g > followBest) followBest = g;
+      }
+    }
+    workBoard[m.to] = 0;
+    workBoard[m.from] = s.turn;
+
+    const total = m.score + followBest * 0.35;
+    if (total > bestVal) {
+      bestVal = total;
+      best = m;
+    }
+  }
+  return best;
 }

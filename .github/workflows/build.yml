@@ -39,7 +39,7 @@ concurrency:
 #   macos-26 → macos-27（必须仍指向 arm64 那份）
 
 env:
-  NSH_VERSION: v0.2.0
+  NSH_VERSION: v0.9.0
 
 jobs:
   check:
