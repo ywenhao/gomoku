@@ -81,7 +81,8 @@ jobs:
             右键点 `弈境.app` → 打开，或者先执行
             `xattr -dr com.apple.quarantine 弈境.app`。
 
-            Android 包用的是标准 debug key，能装到设备上试玩，但上不了应用商店。
+            可用 `apksigner verify --print-certs yijing-android.apk` 查看 Android 安装包的签名证书。
+            Android 会拒绝从调试签名版本覆盖升级到正式签名版本。
           generate_release_notes: true
           # 只有 v* 会走到这里，都是正式版，不标成 pre-release。
           prerelease: false
