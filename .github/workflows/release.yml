@@ -72,7 +72,7 @@ jobs:
             | Windows | `yijing-windows-x64.zip` | 解压后双击 `弈境.exe`，`nsh/` 目录要跟它放在一起 |
             | Linux | `yijing-linux-x64.tar.gz` | 解压后运行 `App`，需要 GTK 4.14+（Ubuntu 24.04 及以上） |
             | macOS | `yijing-macos-arm64.zip` | 解压得到 `弈境.app`，仅 Apple Silicon |
-            | Android | `yijing-android.apk` | debug 签名，允许「未知来源」后可直接安装 |
+            | Android | `yijing-android.apk` | 仅支持 ARM 64 位（`arm64-v8a`），允许「未知来源」后可直接安装 |
             | Web | `yijing-web.zip` | 解压后起任意静态服务器（需要 http，双击 index.html 打不开） |
 
             Windows、Linux、Web 包解压后文件直接位于当前目录，不再额外嵌套「弈境」文件夹。

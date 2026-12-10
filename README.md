@@ -122,7 +122,7 @@ npx wrangler@latest pages deploy dist/web --project-name yijing --branch main
 
 ## 发布
 
-Windows、Linux、macOS、Android、Web的可下载包在 [Releases](https://github.com/ywenhao/gomoku/releases)。macOS为Apple Silicon版；Linux需GTK4.14+；Android未配置仓库签名凭据时为debug签名。iOS可在有签名证书的macOS上本地打包，目前不由CI发布。
+Windows、Linux、macOS、Android、Web的可下载包在 [Releases](https://github.com/ywenhao/gomoku/releases)。macOS为Apple Silicon版，Linux需GTK4.14+。Android 安装包仅支持 ARM 64 位（`arm64-v8a`），未配置仓库签名凭据时为 debug 签名。iOS可在有签名证书的macOS上本地打包，目前不由CI发布。
 
 先把功能代码提交到 `main`，保持工作区干净。版本号和构建号由脚本自动更新，无需手动修改：
 

@@ -70,9 +70,14 @@ try {
   mkdirSync(raw);
   mkdirSync(prepared);
 
+  const packageArgs = ["package", "--target", target, "-o", raw];
+  const hasAbi = extraArgs.some((arg) => arg === "--abi" || arg.startsWith("--abi="));
+  if (target === "android" && !hasAbi) {
+    packageArgs.push("--abi", "arm64-v8a");
+  }
   const result = spawnSync(
     "nsh",
-    ["package", "--target", target, "-o", raw, ...extraArgs, "."],
+    [...packageArgs, ...extraArgs, "."],
     { cwd: root, env: process.env, stdio: "inherit" },
   );
   if (result.error) {
