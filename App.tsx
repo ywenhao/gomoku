@@ -64,7 +64,7 @@ import {
   type StoredRecord,
 } from "./lib/records";
 import { addStudyId, readStudy, type StudyProgress } from "./lib/study";
-import { loadSounds, type SoundName } from "./lib/sound";
+import { createSoundController, type SoundName } from "./lib/sound";
 
 const HUMAN: Player = 1;
 const AI: Player = 2;
@@ -246,6 +246,21 @@ function App() {
     undo: signal(0),
   };
 
+  const soundPlayer = createSoundController({
+    enabled: () => untracked(() => soundOn()),
+    onFallback: (name, url) => {
+      if (untracked(() => soundSrc()[name]) !== url) {
+        soundSrc.update((prev) => ({ ...prev, [name]: url }));
+      }
+      sounds[name].update((n) => n + 1);
+    },
+  });
+
+  /** 避免首次启动水合存档后立刻把默认空值写回磁盘。 */
+  let lastSavedSettings: string | null = null;
+  let lastSavedRecords: string | null = null;
+  let lastSavedStudy: string | null = null;
+
   /* ---------------------------- 派生 ---------------------------- */
   const viewMoves = computed(() => {
     const at = reviewAt();
@@ -337,8 +352,8 @@ function App() {
   }
 
   function playSound(name: SoundName) {
-    if (!soundOn()) return;
-    sounds[name].update((n) => n + 1);
+    if (!untracked(() => soundOn())) return;
+    soundPlayer.play(name);
   }
 
   /** 结算：算分、写战绩、弹结算浮层 */
@@ -978,20 +993,27 @@ function App() {
           records.set(savedRecords);
           study.set(savedStudy);
           savedGame.set(game);
+          lastSavedSettings = raw;
+          lastSavedRecords = recordsRaw ?? "[]";
+          lastSavedStudy = studyRaw ?? JSON.stringify(savedStudy);
           loaded.set(true);
         });
 
         if (gameRaw && !game) Storage.removeItem(GAME_KEY).catch(() => {});
       })
       .catch(() => {
-        if (alive) loaded.set(true);
+        if (alive) {
+          lastSavedRecords = JSON.stringify(untracked(() => records()));
+          lastSavedStudy = JSON.stringify(untracked(() => study()));
+          loaded.set(true);
+        }
       });
     return () => {
       alive = false;
     };
   });
 
-  // 写设置：只在加载完成后写，避免开局用默认值覆盖旧记录
+  // 写设置：只在加载完成后且内容实际变化时写，避免开局多余落盘或覆盖旧记录
   effect(() => {
     const p = progress();
     const lv = level();
@@ -1003,34 +1025,40 @@ function App() {
     const cp = checkerPlayers();
     const tc = timeControl();
     if (!loaded()) return;
-    Storage.setItem(
-      SAVE_KEY,
-      JSON.stringify({
-        ...p,
-        level: lv,
-        mode: md,
-        limitOn: lim,
-        soundOn: so,
-        kind: kd,
-        goSize: gs,
-        checkerPlayers: cp,
-        timeControl: tc,
-      }),
-    ).catch(() => {});
+    const payload = JSON.stringify({
+      ...p,
+      level: lv,
+      mode: md,
+      limitOn: lim,
+      soundOn: so,
+      kind: kd,
+      goSize: gs,
+      checkerPlayers: cp,
+      timeControl: tc,
+    });
+    if (payload === lastSavedSettings) return;
+    lastSavedSettings = payload;
+    Storage.setItem(SAVE_KEY, payload).catch(() => {});
   });
 
   // 棋谱库
   effect(() => {
     const list = records();
     if (!loaded()) return;
-    Storage.setItem(RECORDS_KEY, JSON.stringify(list)).catch(() => {});
+    const payload = JSON.stringify(list);
+    if (payload === lastSavedRecords) return;
+    lastSavedRecords = payload;
+    Storage.setItem(RECORDS_KEY, payload).catch(() => {});
   });
 
   // 学棋 / 残局进度
   effect(() => {
     const s = study();
     if (!loaded()) return;
-    Storage.setItem(STUDY_KEY, JSON.stringify(s)).catch(() => {});
+    const payload = JSON.stringify(s);
+    if (payload === lastSavedStudy) return;
+    lastSavedStudy = payload;
+    Storage.setItem(STUDY_KEY, payload).catch(() => {});
   });
 
   // 写对局存档：每次落子 / 悔棋 / 改设置后写一次；结束或重开时删掉
@@ -1065,17 +1093,42 @@ function App() {
     return () => clearInterval(timer);
   });
 
-  // 启动时合成音效；某个音效失败只是少了那一个，静音也能正常对局
+  // 组件卸载时释放原生音效；启动首屏期间不预热任何音效
   effect(() => {
-    let alive = true;
-    loadSounds()
-      .then((srcs) => {
-        if (alive) soundSrc.set(srcs);
-      })
-      .catch(() => {});
     return () => {
-      alive = false;
+      soundPlayer.dispose();
     };
+  });
+
+  // 静音时立即停止正在播放的音效；进入对局或残局后按棋种错峰预热常用音效
+  effect(() => {
+    const enabled = soundOn();
+    const sc = screen();
+    const tab = lobbyTab();
+    const k = kind();
+    if (!enabled) {
+      soundPlayer.stopAll();
+      return;
+    }
+    if (sc === "home") {
+      if (tab === "puzzles") {
+        soundPlayer.warm(["place", "select", "capture"]);
+      }
+      return;
+    }
+    if (sc === "game" || sc === "go") {
+      soundPlayer.warm(["place", "undo"]);
+      return;
+    }
+    if (k === "chess" || k === "xiangqi") {
+      soundPlayer.warm(["select", "place", "capture", "check"]);
+    } else if (k === "ludo") {
+      soundPlayer.warm(["roll", "select", "place", "capture"]);
+    } else if (k === "connect6" || k === "junqi") {
+      soundPlayer.warm(["select", "place", "capture"]);
+    } else {
+      soundPlayer.warm(["select", "place"]);
+    }
   });
 
   // 最后 5 秒进度条边框红白闪烁，显得急一点

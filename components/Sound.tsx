@@ -1,6 +1,7 @@
 import {
   Video,
   View,
+  computed,
   effect,
   platform,
   signal,
@@ -134,37 +135,40 @@ function SoundPlayer(props: {
   );
 }
 
-/** 隐藏的音效播放器；地址准备好之前什么都不挂，失败时游戏照样能玩。 */
+/** 仅在原生 Sound 不可用时挂载的回退播放器；正常情况不渲染任何节点，零首屏开销。 */
 export function SoundBank(props: {
   srcs: Accessor<Partial<Record<SoundName, string>>>;
   triggers: Record<SoundName, Accessor<number>>;
   prime: Accessor<number>;
   enabled: Accessor<boolean>;
 }) {
+  const active = computed(() => Object.keys(props.srcs()).length > 0);
   return (
-    <View
-      style={{
-        position: "absolute",
-        left: 0,
-        top: 0,
-        width: 1,
-        height: 1,
-        pointerEvents: "none",
-      }}
-    >
-      <Each of={SOUND_NAMES} key="index">
-        {(name) => (
-          <If when={props.srcs()[name()] !== undefined}>
-            <SoundPlayer
-              name={name()}
-              src={props.srcs()[name()]!}
-              trigger={props.triggers[name()]}
-              prime={props.prime}
-              enabled={props.enabled}
-            />
-          </If>
-        )}
-      </Each>
-    </View>
+    <If when={active()}>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: 1,
+          height: 1,
+          pointerEvents: "none",
+        }}
+      >
+        <Each of={SOUND_NAMES} key="index">
+          {(name) => (
+            <If when={props.srcs()[name()] !== undefined}>
+              <SoundPlayer
+                name={name()}
+                src={props.srcs()[name()]!}
+                trigger={props.triggers[name()]}
+                prime={props.prime}
+                enabled={props.enabled}
+              />
+            </If>
+          )}
+        </Each>
+      </View>
+    </If>
   );
 }

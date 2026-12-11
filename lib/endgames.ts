@@ -1,5 +1,10 @@
-import { CHESS_PUZZLES } from "./data/chess-puzzles";
-import { XIANGQI_PUZZLES, type MateProof } from "./data/xiangqi-puzzles";
+import { CHESS_PUZZLES_COUNT, getChessPuzzles } from "./data/chess-puzzles";
+import {
+  XIANGQI_PUZZLES_COUNT,
+  getXiangqiPuzzles,
+  type MateProof,
+} from "./data/xiangqi-puzzles";
+import { lazyArray } from "./lazy";
 import {
   fromFen,
   parseUci,
@@ -38,35 +43,55 @@ const THEME_NAMES: Record<string, string> = {
   bishopEndgame: "象残局",
   endgame: "实用残局",
 };
-export const ENDGAMES: readonly Endgame[] = [
-  ...CHESS_PUZZLES.map((p) => ({
-    id: p.id,
-    kind: "chess" as const,
-    name:
-      (Object.keys(THEME_NAMES)
-        .filter((t) => p.themes.split(" ").includes(t))
-        .map((t) => THEME_NAMES[t])
-        .join(" · ") || "战术训练") +
-      " · " +
-      p.id.slice(3),
-    fen: p.fen,
-    category:
-      p.themes.includes("Endgame") || p.themes.includes("endgame")
-        ? "实用残局"
-        : "战术挑战",
-    rating: p.rating,
-    line: p.moves.split(" "),
-    proof: null,
-    themes: p.themes,
-  })),
-  ...XIANGQI_PUZZLES.map((p) => ({
+const THEME_KEYS = Object.keys(THEME_NAMES);
+
+export const ENDGAMES_COUNT = CHESS_PUZZLES_COUNT + XIANGQI_PUZZLES_COUNT;
+
+let chessEndgames: readonly Endgame[] | null = null;
+let xiangqiEndgames: readonly Endgame[] | null = null;
+let allEndgames: readonly Endgame[] | null = null;
+
+function loadChessEndgames(): readonly Endgame[] {
+  return (chessEndgames ??= getChessPuzzles().map((p) => {
+    const themeSet = new Set(p.themes.split(" "));
+    const labels: string[] = [];
+    for (const key of THEME_KEYS) {
+      if (themeSet.has(key)) labels.push(THEME_NAMES[key]);
+    }
+    return {
+      id: p.id,
+      kind: "chess" as const,
+      name: (labels.join(" · ") || "战术训练") + " · " + p.id.slice(3),
+      fen: p.fen,
+      category:
+        p.themes.includes("Endgame") || p.themes.includes("endgame")
+          ? "实用残局"
+          : "战术挑战",
+      rating: p.rating,
+      line: p.moves.split(" "),
+      proof: null,
+      themes: p.themes,
+    };
+  }));
+}
+
+function loadXiangqiEndgames(): readonly Endgame[] {
+  return (xiangqiEndgames ??= getXiangqiPuzzles().map((p) => ({
     ...p,
     kind: "xiangqi" as const,
     rating: 0,
     line: [],
     themes: p.name,
-  })),
-];
+  })));
+}
+
+export function getEndgames(kind?: RoyalKind): readonly Endgame[] {
+  if (kind === "chess") return loadChessEndgames();
+  if (kind === "xiangqi") return loadXiangqiEndgames();
+  return (allEndgames ??= [...loadChessEndgames(), ...loadXiangqiEndgames()]);
+}
+
+export const ENDGAMES: readonly Endgame[] = lazyArray(() => getEndgames());
 export interface EndgameSession {
   problem: Endgame;
   state: RoyalState;
@@ -197,9 +222,9 @@ export function queryEndgames(
   status: string,
 ): Endgame[] {
   const search = text.trim().toLowerCase();
-  return ENDGAMES.filter(
+  const solvedSet = status === "全部" ? null : new Set(solved);
+  return getEndgames(kind).filter(
     (p) =>
-      p.kind === kind &&
       (!search ||
         `${p.name} ${p.id} ${p.themes}`.toLowerCase().includes(search)) &&
       (category === "全部" || p.category === category) &&
@@ -210,8 +235,8 @@ export function queryEndgames(
           : level === "进阶"
             ? p.rating >= 1200 && p.rating < 1700
             : p.rating >= 1700)) &&
-      (status === "全部" ||
-        (status === "已解" ? solved.includes(p.id) : !solved.includes(p.id))),
+      (!solvedSet ||
+        (status === "已解" ? solvedSet.has(p.id) : !solvedSet.has(p.id))),
   );
 }
 

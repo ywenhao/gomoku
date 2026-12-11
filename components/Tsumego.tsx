@@ -10,8 +10,9 @@ import { Input } from "nsh/base";
 import { Board, type BoardMark } from "./Board";
 import { C, PressButton, Segmented, StoneDot } from "./ui";
 import {
-  TSUMEGO_PROBLEMS,
+  TSUMEGO_COUNT,
   TSUMEGO_LEVEL_NAME,
+  getTsumegoProblems,
   playTsumego,
   queryTsumego,
   startTsumego,
@@ -234,7 +235,7 @@ function ProblemList(props: {
 
   const solvedCount = computed(() => {
     const set = new Set(props.solved);
-    return TSUMEGO_PROBLEMS.filter((p) => set.has(p.id)).length;
+    return getTsumegoProblems().filter((p) => set.has(p.id)).length;
   });
 
   return (
@@ -283,7 +284,7 @@ function ProblemList(props: {
               </Text>
             </View>
             <Text style={{ fontSize: 11, color: C.success, fontWeight: "600" }}>
-              已解 {solvedCount()} / {TSUMEGO_PROBLEMS.length}
+              已解 {solvedCount()} / {TSUMEGO_COUNT}
             </Text>
           </View>
           <Input
@@ -706,10 +707,11 @@ export function Tsumego(props: {
   function neighbor(dir: -1 | 1) {
     const p = selected();
     if (!p) return null;
-    const at = TSUMEGO_PROBLEMS.findIndex((item) => item.id === p.id);
-    if (at < 0) return TSUMEGO_PROBLEMS[0] ?? null;
-    const next = (at + dir + TSUMEGO_PROBLEMS.length) % TSUMEGO_PROBLEMS.length;
-    return TSUMEGO_PROBLEMS[next] ?? null;
+    const all = getTsumegoProblems();
+    const at = all.findIndex((item) => item.id === p.id);
+    if (at < 0) return all[0] ?? null;
+    const next = (at + dir + all.length) % all.length;
+    return all[next] ?? null;
   }
 
   return (

@@ -6,6 +6,7 @@
   "icon": "icon.png",
   "appearance": "light",
   "capabilities": {
+    "audio": true,
     "fs": {
       "read": [
         "${dataDir}"

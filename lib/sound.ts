@@ -1,18 +1,18 @@
 /**
- * 游戏音效：启动时用代码合成 WAV，不往仓库里放音频文件，也不加依赖。
+ * 游戏音效：按需用代码合成 WAV，不往仓库里放音频文件，也不加依赖。
  *
- * - Android / Web：直接生成 WAV data URI，交给隐藏的 <Video> 播放。
- *   NSH 0.2.0 的 fs/promises 在 Android 上不可用，不能依赖运行时写文件。
- * - 桌面端：写到应用数据目录，再把本地路径交给隐藏的 <Video> 播放。
+ * - 优先使用 NSH 0.9.0 原生 `Sound`（Android 底层为 SoundPool，零 Video/TextureView 开销），
+ *   按需合成并延迟加载，绝不在冷启动首帧前阻塞主线程。
+ * - 若宿主平台不支持 `Sound`（`Sound.available()` 返回 false），再按需回退到单音效 `<Video>`。
  *
- * 采样统一为 22.05 kHz / 单声道 / 16-bit PCM —— AVPlayer、MediaPlayer、
- * Media Foundation、GStreamer 和 HTML5 都能直接播。
+ * 采样统一为 22.05 kHz / 单声道 / 16-bit PCM —— SoundPool、AVAudioEngine、
+ * Media Foundation、GStreamer 和 WebAudio 都能直接播。
  */
 
 import { exists, mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { CHECK_VOICE } from "./data/check-voice";
-import { platform } from "nsh";
+import { Sound, platform } from "nsh";
 
 export const SOUND_RATE = 22050;
 
@@ -312,23 +312,42 @@ function encodeWav(samples: Float64Array, peak: number): Uint8Array {
   return bytes;
 }
 
+const BASE64_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+let base64DecodeTable: Int8Array | null = null;
+
+function decodeTable(): Int8Array {
+  if (base64DecodeTable) return base64DecodeTable;
+  const table = new Int8Array(128);
+  table.fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i++) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  base64DecodeTable = table;
+  return table;
+}
+
 function decodeVoice(text: string): Uint8Array {
-  const alphabet =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const out: number[] = [];
-  let bits = 0,
-    value = 0;
-  for (const c of text) {
-    const n = alphabet.indexOf(c);
+  const table = decodeTable();
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 61 /* '=' */) end--;
+  const out = new Uint8Array((end * 3) >> 2);
+  let pos = 0;
+  let bits = 0;
+  let value = 0;
+  for (let i = 0; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 128) break;
+    const n = table[code];
     if (n < 0) break;
     value = (value << 6) | n;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
-      out.push((value >> bits) & 255);
+      out[pos++] = (value >> bits) & 255;
     }
   }
-  return new Uint8Array(out);
+  return pos === out.length ? out : out.subarray(0, pos);
 }
 const cache = new Map<SoundName, Uint8Array>();
 
@@ -344,41 +363,56 @@ export function synthesizeSound(name: SoundName): Uint8Array {
   return wav;
 }
 
+let soundDirReady: Promise<string | null> | null = null;
+
+async function ensureSoundDir(): Promise<string | null> {
+  if (soundDirReady) return soundDirReady;
+  soundDirReady = (async () => {
+    const dataDir = process.dataDir;
+    if (!dataDir) return null;
+    const dir = join(dataDir, "sounds");
+    try {
+      await mkdir(dir, { recursive: true });
+      return dir;
+    } catch (error) {
+      console.warn("音效目录创建失败", error);
+      return null;
+    }
+  })();
+  return soundDirReady;
+}
+
+/** 仅在原生 Sound 不可用时，按需准备单个音效的回退播放地址。 */
+export async function soundUrl(name: SoundName): Promise<string | null> {
+  if (platform.os === "web" || platform.os === "android") {
+    // 总是先让出一个微任务，避免在同步渲染阶段阻塞首屏
+    await Promise.resolve();
+    const base64 =
+      name === "check" ? CHECK_VOICE : encodeBase64(synthesizeSound(name));
+    return "data:audio/wav;base64," + base64;
+  }
+
+  const dir = await ensureSoundDir();
+  if (!dir) return null;
+  try {
+    const file = join(dir, `gomoku-${name}-v${FILE_VERSION}.wav`);
+    if (!(await exists(file))) await writeFile(file, synthesizeSound(name));
+    return platform.os === "ios" ? soundFileUri(file) : file;
+  } catch (error) {
+    console.warn("音效文件准备失败", name, error);
+    return null;
+  }
+}
+
 /**
  * 可播放的地址，按平台只准备一次。某个音效准备失败只会少了那一个，
  * 不会影响游戏本身（静音也能玩）。
  */
 export async function soundUrls(): Promise<Partial<Record<SoundName, string>>> {
   const urls: Partial<Record<SoundName, string>> = {};
-
-  if (platform.os === "web" || platform.os === "android") {
-    for (const name of SOUND_NAMES) {
-      // Android MediaPlayer 支持 base64 data URI；Web 也不依赖 QuickJS Blob URL。
-      urls[name] =
-        "data:audio/wav;base64," + encodeBase64(synthesizeSound(name));
-    }
-    return urls;
-  }
-
-  const dataDir = process.dataDir;
-  if (!dataDir) return urls;
-
-  const dir = join(dataDir, "sounds");
-  try {
-    await mkdir(dir, { recursive: true });
-  } catch (error) {
-    console.warn("音效目录创建失败", error);
-    return urls;
-  }
-
   for (const name of SOUND_NAMES) {
-    try {
-      const file = join(dir, `gomoku-${name}-v${FILE_VERSION}.wav`);
-      if (!(await exists(file))) await writeFile(file, synthesizeSound(name));
-      urls[name] = platform.os === "ios" ? soundFileUri(file) : file;
-    } catch (error) {
-      console.warn("音效文件准备失败", name, error);
-    }
+    const url = await soundUrl(name);
+    if (url) urls[name] = url;
   }
   return urls;
 }
@@ -402,19 +436,19 @@ export function soundFileUri(file: string): string {
 }
 
 function encodeBase64(bytes: Uint8Array): string {
-  const alphabet =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const chunks: string[] = [];
+  const chunks: string[] = new Array(Math.ceil(bytes.length / 3));
+  let out = 0;
   for (let i = 0; i < bytes.length; i += 3) {
     const a = bytes[i],
       b = bytes[i + 1] ?? 0,
       c = bytes[i + 2] ?? 0;
-    chunks.push(
-      alphabet[a >> 2] +
-        alphabet[((a & 3) << 4) | (b >> 4)] +
-        (i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : "=") +
-        (i + 2 < bytes.length ? alphabet[c & 63] : "="),
-    );
+    chunks[out++] =
+      BASE64_ALPHABET[a >> 2] +
+      BASE64_ALPHABET[((a & 3) << 4) | (b >> 4)] +
+      (i + 1 < bytes.length
+        ? BASE64_ALPHABET[((b & 15) << 2) | (c >> 6)]
+        : "=") +
+      (i + 2 < bytes.length ? BASE64_ALPHABET[c & 63] : "=");
   }
   return chunks.join("");
 }
@@ -425,4 +459,171 @@ let pending: Promise<Partial<Record<SoundName, string>>> | null = null;
 export function loadSounds(): Promise<Partial<Record<SoundName, string>>> {
   if (!pending) pending = soundUrls();
   return pending;
+}
+
+export interface SoundController {
+  /** 播放指定音效；未加载时按需异步合成并播放，绝不阻塞首屏。 */
+  play(name: SoundName): void;
+  /** 进入对局后错峰预热常用音效，降低首次落子延迟。 */
+  warm(names: readonly SoundName[]): void;
+  /** 静音或退出时停止正在播放的音效并取消未执行的预热。 */
+  stopAll(): void;
+  /** 释放已加载的原生 Sound 资源。 */
+  dispose(): void;
+}
+
+/**
+ * 原生 Sound 播放器：
+ * - 启动期零开销：直到首次播放或进入对局预热才查询 `Sound.available()` 并按需加载；
+ * - 所有 `Sound.load` 都在微任务中执行，避免绑定到短期 reactive effect 作用域被提前释放；
+ * - 若宿主平台不支持原生 `Sound`，通过 `onFallback` 按需回退到 `<Video>`。
+ */
+export function createSoundController(options: {
+  enabled: () => boolean;
+  onFallback?: (name: SoundName, url: string) => void;
+}): SoundController {
+  let disposed = false;
+  let availablePromise: Promise<boolean> | null = null;
+  const loaded = new Map<SoundName, Sound>();
+  const loading = new Map<SoundName, Promise<Sound | null>>();
+  const fallbackUrls = new Map<SoundName, Promise<string | null>>();
+  const warmTimers = new Set<number>();
+
+  const clearWarmTimers = () => {
+    for (const timer of warmTimers) clearTimeout(timer);
+    warmTimers.clear();
+  };
+
+  const checkAvailable = (): Promise<boolean> => {
+    if (!availablePromise) {
+      availablePromise = Sound.available().catch(() => false);
+    }
+    return availablePromise;
+  };
+
+  const ensureNative = (name: SoundName): Promise<Sound | null> => {
+    const cached = loaded.get(name);
+    if (cached) return Promise.resolve(cached);
+    const inflight = loading.get(name);
+    if (inflight) return inflight;
+
+    const job = (async () => {
+      // await 保证后续 Sound.load 运行在微任务中，不附着到调用方的 reactive effect
+      const ok = await checkAvailable();
+      if (!ok || disposed) return null;
+      try {
+        const sound = await Sound.load(synthesizeSound(name));
+        if (disposed) {
+          sound.dispose();
+          return null;
+        }
+        loaded.set(name, sound);
+        return sound;
+      } catch (error) {
+        console.warn("音效加载失败", name, error);
+        return null;
+      } finally {
+        loading.delete(name);
+      }
+    })();
+
+    loading.set(name, job);
+    return job;
+  };
+
+  const playFallback = (name: SoundName) => {
+    if (!options.onFallback) return;
+    let job = fallbackUrls.get(name);
+    if (!job) {
+      job = soundUrl(name).catch(() => null);
+      fallbackUrls.set(name, job);
+    }
+    job
+      .then((url) => {
+        if (!disposed && url && options.enabled()) {
+          options.onFallback?.(name, url);
+        }
+      })
+      .catch(() => {});
+  };
+
+  return {
+    play(name: SoundName) {
+      if (disposed || !options.enabled()) return;
+      const ready = loaded.get(name);
+      if (ready) {
+        try {
+          ready.play();
+        } catch (error) {
+          console.warn("音效播放失败", name, error);
+        }
+        return;
+      }
+      const requestedAt = Date.now();
+      ensureNative(name)
+        .then((sound) => {
+          if (disposed || !options.enabled()) return;
+          if (sound) {
+            // 若解码耗时过长（例如后台挂起后恢复），跳过已经过期的短音效
+            if (Date.now() - requestedAt <= 800) {
+              try {
+                sound.play();
+              } catch (error) {
+                console.warn("音效播放失败", name, error);
+              }
+            }
+            return;
+          }
+          checkAvailable()
+            .then((ok) => {
+              if (!ok && !disposed && options.enabled()) playFallback(name);
+            })
+            .catch(() => {});
+        })
+        .catch(() => {});
+    },
+
+    warm(names: readonly SoundName[]) {
+      if (disposed || !options.enabled()) return;
+      clearWarmTimers();
+      let step = 0;
+      for (const name of names) {
+        if (loaded.has(name) || loading.has(name)) continue;
+        const delay = 140 + step * 90;
+        step++;
+        const timer = setTimeout(() => {
+          warmTimers.delete(timer);
+          if (disposed || !options.enabled()) return;
+          ensureNative(name).catch(() => {});
+        }, delay);
+        warmTimers.add(timer);
+      }
+    },
+
+    stopAll() {
+      clearWarmTimers();
+      for (const sound of loaded.values()) {
+        try {
+          sound.stop();
+        } catch {
+          /* 已释放或平台不支持停止时忽略 */
+        }
+      }
+    },
+
+    dispose() {
+      disposed = true;
+      clearWarmTimers();
+      for (const sound of loaded.values()) {
+        try {
+          sound.dispose();
+        } catch {
+          /* 忽略重复释放 */
+        }
+      }
+      loaded.clear();
+      loading.clear();
+      fallbackUrls.clear();
+    },
+  };
 }

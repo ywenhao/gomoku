@@ -3,8 +3,8 @@ import { Input } from "nsh/base";
 import { C, GameBadge, PressButton } from "./ui";
 import { MultiBoard } from "./MultiBoard";
 import {
-  ENDGAMES,
   ENDGAME_CREDITS,
+  getEndgames,
   startEndgame,
   playEndgame,
   endgameHint,
@@ -83,12 +83,10 @@ export function Endgames(props: {
   const visible = computed(() =>
     list().slice(current() * 12, current() * 12 + 12),
   );
-  const totalForKind = computed(
-    () => ENDGAMES.filter((p) => p.kind === kind()).length,
-  );
+  const totalForKind = computed(() => getEndgames(kind()).length);
   const solvedForKind = computed(() => {
     const set = new Set(props.solved);
-    return ENDGAMES.filter((p) => p.kind === kind() && set.has(p.id)).length;
+    return getEndgames(kind()).filter((p) => set.has(p.id)).length;
   });
 
   const view = computed(() => {

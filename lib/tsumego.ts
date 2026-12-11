@@ -8,7 +8,9 @@
 import type { Difficulty, Player } from "./gomoku";
 import { playGo, type GoMove } from "./go";
 import {
+  TSUMEGO_COUNT,
   TSUMEGO_PROBLEMS,
+  getTsumegoProblems,
   type TsumegoNode,
   type TsumegoProblem,
 } from "./data/tsumego";
@@ -145,7 +147,7 @@ export interface TsumegoQuery {
 
 export function queryTsumego(q: TsumegoQuery): TsumegoProblem[] {
   const text = q.text.trim().toLowerCase();
-  const out = TSUMEGO_PROBLEMS.filter((p) => {
+  const out = getTsumegoProblems().filter((p) => {
     if (q.level !== "全部" && p.level !== q.level) return false;
     if (q.region !== "全部" && p.region !== q.region) return false;
     if (!text) return true;
@@ -177,5 +179,5 @@ export function nextProblem(
   return list[(at + 1) % list.length] ?? null;
 }
 
-export { TSUMEGO_PROBLEMS };
+export { TSUMEGO_COUNT, TSUMEGO_PROBLEMS, getTsumegoProblems };
 export type { TsumegoProblem, TsumegoNode };

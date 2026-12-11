@@ -302,27 +302,22 @@ test("双人模式菜单打开时倒计时也暂停", async () => {
 });
 
 for (const platform of ["web", "android"] as const) {
-  test(`${platform} 上会挂载全部音效播放器并支持落子`, async () => {
-    const app = await fresh({ platform });
-    await app.waitFor("id:sound-place");
-    for (const name of [
-      "place",
-      "select",
-      "tick",
-      "timeout",
-      "win",
-      "loss",
-      "draw",
-      "check",
-      "roll",
-      "capture",
-      "undo",
-    ]) {
-      expect(app.count(`id:sound-${name}`)).toBe(1);
-    }
-    // 触发一次落子音效，确认隐藏播放器不会把对局弄崩
+  test(`${platform} 启动期不预挂 Video 播放器，落子后按需通过原生 Sound 播放音效`, async () => {
+    const app = await open("./App.tsx", { platform, storage: {} });
+    await app.waitFor("id:home-new");
+    // 首页冷启动不挂载隐藏 Video，也不提前合成加载音频
+    expect(app.count("id:sound-place")).toBe(0);
+    expect(app.audio().length).toBe(0);
+
+    await app.press("id:home-new");
+    await app.waitFor("id:cell-7-7");
     await app.press("id:cell-7-7");
     expect(app.shows("id:stone-7-7-b")).toBe(true);
+    await app.waitUntil(() =>
+      app.audio().some((call) => call.command === "play"),
+    );
+    expect(app.audio().some((call) => call.command === "load")).toBe(true);
+    expect(app.count("id:sound-place")).toBe(0);
   });
 }
 

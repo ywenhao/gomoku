@@ -1,6 +1,6 @@
 import { Text, View, computed, effect, signal } from "nsh";
-import { ENDGAMES } from "../lib/endgames";
-import { TSUMEGO_PROBLEMS } from "../lib/tsumego";
+import { ENDGAMES_COUNT } from "../lib/endgames";
+import { TSUMEGO_COUNT } from "../lib/tsumego";
 import type { SoundName } from "../lib/sound";
 import { Endgames } from "./Endgames";
 import { Tsumego } from "./Tsumego";
@@ -14,7 +14,7 @@ const PUZZLE_OPTIONS: readonly { key: PuzzleGame; label: string }[] = [
   { key: "xiangqi", label: "象棋 · 900" },
 ];
 
-const TOTAL_PUZZLES = TSUMEGO_PROBLEMS.length + ENDGAMES.length;
+const TOTAL_PUZZLES = TSUMEGO_COUNT + ENDGAMES_COUNT;
 
 /** 统一残局与题库中心：围棋死活（420）、国际象棋（600）、中国象棋（900）一键切换。 */
 export function PuzzlesHub(props: {

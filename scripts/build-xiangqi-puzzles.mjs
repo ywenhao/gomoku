@@ -77,9 +77,13 @@ for (const row of chosen) {
     row.category = "杀法挑战";
   }
 }
+const asciiJson = JSON.stringify(chosen).replace(
+  /[^\x00-\x7f]/g,
+  (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+);
 await writeFile(
   "lib/data/xiangqi-puzzles.ts",
-  `/** Adapted from dffge552/xiangqi-pwa-offline (MIT). Generated; see XIANGQI-PROBLEMS-LICENSE.txt. */\nimport type {RoyalMove} from "../royal";\nexport interface MateProof {move:RoyalMove;responses:{move:RoyalMove;node:MateProof}[]}\nexport interface XiangqiPuzzle {id:string;name:string;fen:string;category:string;proof:MateProof|null}\nexport const XIANGQI_PUZZLES:readonly XiangqiPuzzle[]=${JSON.stringify(chosen)};\n`,
+  `import { lazyArray } from "../lazy";\n/** Adapted from dffge552/xiangqi-pwa-offline (MIT). Generated; see XIANGQI-PROBLEMS-LICENSE.txt. */\nimport type {RoyalMove} from "../royal";\nexport interface MateProof {move:RoyalMove;responses:{move:RoyalMove;node:MateProof}[]}\nexport interface XiangqiPuzzle {id:string;name:string;fen:string;category:string;proof:MateProof|null}\nexport const XIANGQI_PUZZLES_COUNT = ${chosen.length};\nconst XIANGQI_PUZZLES_RAW = ${JSON.stringify(asciiJson)};\nlet cachedXiangqi: readonly XiangqiPuzzle[] | null = null;\nexport function getXiangqiPuzzles(): readonly XiangqiPuzzle[] {\n  return (cachedXiangqi ??= JSON.parse(XIANGQI_PUZZLES_RAW) as XiangqiPuzzle[]);\n}\nexport const XIANGQI_PUZZLES: readonly XiangqiPuzzle[] = lazyArray(getXiangqiPuzzles);\n`,
 );
 await copyFile(join(root, "LICENSE"), "lib/data/XIANGQI-PROBLEMS-LICENSE.txt");
 console.log(

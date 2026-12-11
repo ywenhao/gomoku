@@ -337,7 +337,9 @@ for (const [folder, files] of collectFiles()) {
 
 // 名称里带上稳定的序号，方便搜索、排序和记录进度。
 mkdirSync(dirname(outFile), { recursive: true });
-const header = `/**
+const header = `import { lazyArray } from "../lazy";
+
+/**
  * 自动生成，请勿手改：node scripts/build-tsumego.mjs
  *
  * 题面与解答来自 Go Game Guru 的 Weekly Go Problems：
@@ -377,10 +379,22 @@ export const TSUMEGO_SOURCE = {
   license: "CC BY-NC-SA 4.0",
 } as const;
 
-export const TSUMEGO_PROBLEMS: TsumegoProblem[] = `;
+export const TSUMEGO_COUNT = ${problems.length};
+
+const TSUMEGO_RAW = `;
+const asciiJson = JSON.stringify(problems).replace(
+  /[^\x00-\x7f]/g,
+  (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+);
 writeFileSync(
   outFile,
-  header + "JSON.parse(" + JSON.stringify(JSON.stringify(problems)) + ") as TsumegoProblem[];\n",
+  header +
+    JSON.stringify(asciiJson) +
+    `;\nlet cachedTsumego: readonly TsumegoProblem[] | null = null;\n\n` +
+    `export function getTsumegoProblems(): readonly TsumegoProblem[] {\n` +
+    `  return (cachedTsumego ??= JSON.parse(TSUMEGO_RAW) as TsumegoProblem[]);\n` +
+    `}\n\n` +
+    `export const TSUMEGO_PROBLEMS: readonly TsumegoProblem[] = lazyArray(getTsumegoProblems);\n`,
 );
 
 const counts = problems.reduce((map, p) => {

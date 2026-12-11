@@ -22,65 +22,20 @@ const DX = [1, 0, 1, 1] as const;
 const DY = [0, 1, 1, -1] as const;
 
 /* ------------------------------------------------------------------ */
-/* 预计算表：距离表、四方向射线、Zobrist 哈希                          */
+/* 预计算表：首次需要五子棋 AI 时惰性初始化，避免阻塞应用冷启动           */
 /* ------------------------------------------------------------------ */
 
 const NEIGH1: Int16Array[] = [];
 const NEIGH2: Int16Array[] = [];
 
 /** 每个点四个方向的 9 格射线（相对偏移 -4..4），出界记 -1。 */
-const RAYS = new Int16Array(4 * CELL_COUNT * 9);
-
-for (let y = 0; y < N; y++) {
-  for (let x = 0; x < N; x++) {
-    const a: number[] = [];
-    const b: number[] = [];
-    for (let dy = -2; dy <= 2; dy++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        if (dx === 0 && dy === 0) continue;
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
-        const j = ny * N + nx;
-        b.push(j);
-        if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) a.push(j);
-      }
-    }
-    NEIGH1.push(Int16Array.from(a));
-    NEIGH2.push(Int16Array.from(b));
-
-    const i = y * N + x;
-    for (let d = 0; d < 4; d++) {
-      const base = (d * CELL_COUNT + i) * 9;
-      for (let k = 0; k < 9; k++) {
-        const nx = x + DX[d] * (k - 4);
-        const ny = y + DY[d] * (k - 4);
-        RAYS[base + k] =
-          nx < 0 || ny < 0 || nx >= N || ny >= N ? -1 : ny * N + nx;
-      }
-    }
-  }
-}
+let RAYS!: Int16Array;
 
 /** 固定种子的 Zobrist 随机数，保证同局面哈希可复现。 */
-const ZOB_HI = new Uint32Array(3 * CELL_COUNT);
-const ZOB_LO = new Uint32Array(3 * CELL_COUNT);
+let ZOB_HI!: Uint32Array;
+let ZOB_LO!: Uint32Array;
 const ZOB_TURN_HI = 0x9e3779b9;
 const ZOB_TURN_LO = 0x85ebca6b;
-
-{
-  let s = 0x243f6a88;
-  const nextU32 = () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return (t ^ (t >>> 14)) >>> 0;
-  };
-  for (let i = 0; i < 3 * CELL_COUNT; i++) {
-    ZOB_HI[i] = nextU32();
-    ZOB_LO[i] = nextU32();
-  }
-}
 
 /* ------------------------------------------------------------------ */
 /* 固定大小置换表（按调用代次隔离，无跨调用状态残留）                    */
@@ -93,13 +48,13 @@ const TT_EXACT = 1;
 const TT_LOWER = 2;
 const TT_UPPER = 3;
 
-const ttGenArr = new Uint32Array(TT_SIZE);
-const ttKeyHi = new Uint32Array(TT_SIZE);
-const ttKeyLo = new Uint32Array(TT_SIZE);
-const ttDepth = new Int8Array(TT_SIZE);
-const ttFlag = new Uint8Array(TT_SIZE);
-const ttMove = new Int16Array(TT_SIZE);
-const ttScore = new Int32Array(TT_SIZE);
+let ttGenArr!: Uint32Array;
+let ttKeyHi!: Uint32Array;
+let ttKeyLo!: Uint32Array;
+let ttDepth!: Int8Array;
+let ttFlag!: Uint8Array;
+let ttMove!: Int16Array;
+let ttScore!: Int32Array;
 let currentGen = 0;
 
 function resetTt(): number {
@@ -112,46 +67,127 @@ function resetTt(): number {
 }
 
 /* ------------------------------------------------------------------ */
-/* 单点单方向查表评分                                                   */
+/* 单点单方向查表评分（中心格恒为己方，故仅需 4^8 = 65536 项）           */
 /* ------------------------------------------------------------------ */
 
 const WINDOW_SCORE = [0, 6, 220, 6_000, 120_000, FIVE];
-const PATTERN_SCORE = new Int32Array(4 ** 9);
+let PATTERN_SCORE!: Int32Array;
+let MOVE_IDX_POOL!: Int16Array[];
+let MOVE_VAL_POOL!: Float64Array[];
+let tablesReady = false;
 
-{
-  const cells = new Uint8Array(9);
-  for (let left = 0; left < 4 ** 4; left++) {
-    let l = left;
-    for (let k = 3; k >= 0; k--) {
-      cells[k] = l & 3;
-      l >>= 2;
-    }
-    cells[4] = 1;
+const MAX_PLY = 16;
 
-    for (let right = 0; right < 4 ** 4; right++) {
-      let r = right;
-      for (let k = 8; k >= 5; k--) {
-        cells[k] = r & 3;
-        r >>= 2;
-      }
+function ensureTables(): void {
+  if (tablesReady) return;
+  tablesReady = true;
 
-      let total = 0;
-      for (let s = 0; s <= 4; s++) {
-        let own = 0;
-        let blocked = false;
-        for (let k = 0; k < 5; k++) {
-          const v = cells[s + k];
-          if (v === 2 || v === 3) {
-            blocked = true;
-            break;
-          }
-          if (v === 1) own++;
+  RAYS = new Int16Array(4 * CELL_COUNT * 9);
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const a: number[] = [];
+      const b: number[] = [];
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+          const j = ny * N + nx;
+          b.push(j);
+          if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) a.push(j);
         }
-        if (!blocked) total += WINDOW_SCORE[own];
       }
+      NEIGH1.push(Int16Array.from(a));
+      NEIGH2.push(Int16Array.from(b));
 
-      const code = (((left << 2) | 1) << 8) | right;
-      PATTERN_SCORE[code] = total;
+      const i = y * N + x;
+      for (let d = 0; d < 4; d++) {
+        const base = (d * CELL_COUNT + i) * 9;
+        for (let k = 0; k < 9; k++) {
+          const nx = x + DX[d] * (k - 4);
+          const ny = y + DY[d] * (k - 4);
+          RAYS[base + k] =
+            nx < 0 || ny < 0 || nx >= N || ny >= N ? -1 : ny * N + nx;
+        }
+      }
+    }
+  }
+
+  ZOB_HI = new Uint32Array(3 * CELL_COUNT);
+  ZOB_LO = new Uint32Array(3 * CELL_COUNT);
+  let s = 0x243f6a88;
+  const nextU32 = () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  for (let i = 0; i < 3 * CELL_COUNT; i++) {
+    ZOB_HI[i] = nextU32();
+    ZOB_LO[i] = nextU32();
+  }
+
+  ttGenArr = new Uint32Array(TT_SIZE);
+  ttKeyHi = new Uint32Array(TT_SIZE);
+  ttKeyLo = new Uint32Array(TT_SIZE);
+  ttDepth = new Int8Array(TT_SIZE);
+  ttFlag = new Uint8Array(TT_SIZE);
+  ttMove = new Int16Array(TT_SIZE);
+  ttScore = new Int32Array(TT_SIZE);
+
+  MOVE_IDX_POOL = Array.from({ length: MAX_PLY }, () => new Int16Array(16));
+  MOVE_VAL_POOL = Array.from({ length: MAX_PLY }, () => new Float64Array(16));
+
+  // 预计算右半段 (c5,c6,c7,c8) 的窗口计数，将 65536 项初始化压缩为纯算术运算
+  const r1Arr = new Int8Array(256);
+  const r2Arr = new Int8Array(256);
+  const r3Arr = new Int8Array(256);
+  const rw4Arr = new Int32Array(256);
+  for (let right = 0; right < 256; right++) {
+    const c5 = (right >> 6) & 3;
+    const c6 = (right >> 4) & 3;
+    const c7 = (right >> 2) & 3;
+    const c8 = right & 3;
+    const b5 = c5 >= 2;
+    const b6 = b5 || c6 >= 2;
+    const b7 = b6 || c7 >= 2;
+    const b8 = b7 || c8 >= 2;
+    const n5 = c5 === 1 ? 1 : 0;
+    const n6 = n5 + (c6 === 1 ? 1 : 0);
+    const n7 = n6 + (c7 === 1 ? 1 : 0);
+    const n8 = n7 + (c8 === 1 ? 1 : 0);
+    r1Arr[right] = b5 ? -1 : n5;
+    r2Arr[right] = b6 ? -1 : n6;
+    r3Arr[right] = b7 ? -1 : n7;
+    rw4Arr[right] = b8 ? 0 : WINDOW_SCORE[1 + n8];
+  }
+
+  PATTERN_SCORE = new Int32Array(1 << 16);
+  for (let left = 0; left < 256; left++) {
+    const c0 = (left >> 6) & 3;
+    const c1 = (left >> 4) & 3;
+    const c2 = (left >> 2) & 3;
+    const c3 = left & 3;
+    const b3 = c3 >= 2;
+    const b2 = b3 || c2 >= 2;
+    const b1 = b2 || c1 >= 2;
+    const b0 = b1 || c0 >= 2;
+    const n3 = c3 === 1 ? 1 : 0;
+    const n2 = n3 + (c2 === 1 ? 1 : 0);
+    const n1 = n2 + (c1 === 1 ? 1 : 0);
+    const n0 = n1 + (c0 === 1 ? 1 : 0);
+    const lw0 = b0 ? 0 : WINDOW_SCORE[1 + n0];
+    const l1 = b1 ? -1 : n1;
+    const l2 = b2 ? -1 : n2;
+    const l3 = b3 ? -1 : n3;
+    const base = left << 8;
+    for (let right = 0; right < 256; right++) {
+      let total = lw0 + rw4Arr[right];
+      if (l1 >= 0 && r1Arr[right] >= 0) total += WINDOW_SCORE[1 + l1 + r1Arr[right]];
+      if (l2 >= 0 && r2Arr[right] >= 0) total += WINDOW_SCORE[1 + l2 + r2Arr[right]];
+      if (l3 >= 0 && r3Arr[right] >= 0) total += WINDOW_SCORE[1 + l3 + r3Arr[right]];
+      PATTERN_SCORE[base | right] = total;
     }
   }
 }
@@ -196,8 +232,6 @@ function updateDirScore(st: SearchState, i: number, d: number): void {
       c2 = (c2 << 2) | MAP_TWO[v];
     }
   }
-  c1 = (c1 << 2) | 1;
-  c2 = (c2 << 2) | 1;
   for (let k = 5; k < 9; k++) {
     const j = RAYS[base + k];
     if (j < 0) {
@@ -220,6 +254,7 @@ function updateDirScore(st: SearchState, i: number, d: number): void {
 }
 
 function initState(board: readonly number[]): SearchState {
+  ensureTables();
   const b = Uint8Array.from(board);
   const n1 = new Uint8Array(CELL_COUNT);
   const n2 = new Uint8Array(CELL_COUNT);
@@ -678,16 +713,6 @@ function outOfBudget(ctx: Ctx): boolean {
   }
   return false;
 }
-
-const MAX_PLY = 16;
-const MOVE_IDX_POOL: Int16Array[] = Array.from(
-  { length: MAX_PLY },
-  () => new Int16Array(16),
-);
-const MOVE_VAL_POOL: Float64Array[] = Array.from(
-  { length: MAX_PLY },
-  () => new Float64Array(16),
-);
 
 function negamax(
   st: SearchState,
